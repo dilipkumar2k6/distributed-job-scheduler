@@ -1,0 +1,23 @@
+[package]
+name = "recurring-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+common-types = { workspace = true }
+kafka-kit = { workspace = true }
+redis-kit = { workspace = true }
+scylla-kit = { workspace = true }
+scheduler-coordinator = { path = "../scheduler-coordinator" }
+ingress-service = { path = "../ingress-service" }
+telemetry-kit = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+dashmap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }

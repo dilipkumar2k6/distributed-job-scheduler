@@ -1,0 +1,16 @@
+# Purpose: 3-broker 3-AZ KRaft Kafka cluster for Tier 1/2 dispatch, .deferred retries, DLQ, buffered ingress, recurring batons, and lifecycle events.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-bulk-headless
+  namespace: scheduler
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: kafka-bulk
+  ports:
+    - name: client
+      port: 9092
+    - name: controller
+      port: 9093

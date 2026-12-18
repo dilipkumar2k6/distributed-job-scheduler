@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-slo-alerts
+  namespace: scheduler
+data:
+  slo-alerts.yaml: |
+    groups:
+      - name: planet-scale-scheduler-slos
+        interval: 30s
+        rules:
+          - alert: Tier0DispatchLatencyFastBurn
+            expr: histogram_quantile(0.99, sum(rate(dispatch_e2e_latency_ms_bucket{tier="tier0"}[5m])) by (le)) > 20
+            for: 2m
+            labels:
+              severity: critical
+              runbook: RUNBOOK-01-TIER0-LATENCY
+            annotations:
+              summary: "Tier 0 P99 dispatch latency breached 20ms SLO"
+          - alert: WorkerZombieFencingSpike
+            expr: sum(rate(lease_fencing_rejections_total[5m])) > 5
+            for: 2m
+            labels:
+              severity: warning
+              runbook: RUNBOOK-02-ZOMBIE-FENCING
+            annotations:
+              summary: "Elevated zombie fencing rejections detected across worker fleet"
+          - alert: DlqRoutingFastBurn
+            expr: sum(rate(dlq_routed_total[5m])) > 50
+            for: 5m
+            labels:
+              severity: critical
+              runbook: RUNBOOK-03-DLQ-TRIAGE
+            annotations:
+              summary: "High DLQ routing rate; inspect Control Plane DLQ Triage by error_fingerprint"

@@ -1,0 +1,22 @@
+# Purpose: One-shot bootstrap job creating kafka-realtime topics with RF=3 and min.insync.replicas=2.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafka-realtime-topic-init
+  namespace: scheduler
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: init
+          image: apache/kafka:3.8.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              for t in jobs.dispatch.tier0 jobs.staging.ephemeral; do
+                /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-realtime-headless:9092 \
+                  --create --if-not-exists --topic "$t" --partitions 12 --replication-factor 3 \
+                  --config min.insync.replicas=2
+              done

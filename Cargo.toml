@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "libs/common-types",
+    "libs/kafka-kit",
+    "libs/redis-kit",
+    "libs/config-kit",
+    "libs/telemetry-kit",
+    "libs/scylla-kit",
+    "services/dispatch-worker",
+    "services/deferred-forwarder",
+    "services/scheduler-coordinator",
+    "services/scheduler-node",
+    "services/ingress-service",
+    "services/recurring-engine",
+    "services/control-plane",
+    "tools/job-gen",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+tokio = { version = "1.42", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+async-trait = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1.11", features = ["v4", "v5", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.8"
+bytes = "1.9"
+dashmap = "6.1"
+parking_lot = "0.12"
+lru = "0.12"
+prometheus = "0.13"
+rdkafka = { version = "0.36", features = ["tokio", "cmake-build"] }
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager", "cluster-async"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+axum = "0.7"
+clap = { version = "4.5", features = ["derive", "env"] }
+futures = "0.3"
+sha2 = "0.10"
+hex = "0.4"
+scylla = "0.14"
+
+# Internal workspace crates
+common-types = { path = "libs/common-types" }
+kafka-kit = { path = "libs/kafka-kit" }
+redis-kit = { path = "libs/redis-kit" }
+config-kit = { path = "libs/config-kit" }
+telemetry-kit = { path = "libs/telemetry-kit" }
+scylla-kit = { path = "libs/scylla-kit" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

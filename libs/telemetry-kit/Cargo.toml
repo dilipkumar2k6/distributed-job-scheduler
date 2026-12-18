@@ -1,0 +1,12 @@
+[package]
+name = "telemetry-kit"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum.workspace = true
+prometheus.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true

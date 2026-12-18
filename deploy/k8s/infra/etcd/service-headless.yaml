@@ -1,0 +1,16 @@
+# Purpose: 3-node 3-AZ Regional etcd Raft Config Store watched by workers (config-kit) for live per-tenant concurrency cap overrides (max_inflight_per_tenant) and SHARED vs. DEDICATED partition-class routing without restarts.
+apiVersion: v1
+kind: Service
+metadata:
+  name: etcd-headless
+  namespace: scheduler
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: etcd
+  ports:
+    - name: client
+      port: 2379
+    - name: peer
+      port: 2380

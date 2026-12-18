@@ -1,0 +1,27 @@
+[package]
+name = "dispatch-worker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+common-types.workspace = true
+kafka-kit.workspace = true
+redis-kit.workspace = true
+config-kit.workspace = true
+telemetry-kit.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+rdkafka.workspace = true
+reqwest.workspace = true
+clap.workspace = true
+dashmap.workspace = true
+parking_lot.workspace = true
+lru.workspace = true
+bytes.workspace = true
+futures.workspace = true
+rand.workspace = true

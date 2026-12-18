@@ -1,0 +1,32 @@
+# Purpose: One-shot idempotent bootstrap job that initializes the 3-primary + 3-replica scheduler-idemp-redis Cluster across all 3 AZs.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: scheduler-idemp-redis-cluster-init
+  namespace: scheduler
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: init
+          image: redis:7.4-alpine
+          command:
+            - /bin/sh
+            - -c
+            - |
+              NODES=""
+              for i in 0 1 2 3 4 5; do
+                HOST="scheduler-idemp-redis-${i}.scheduler-idemp-redis-headless"
+                until redis-cli -h "$HOST" -p 6379 ping | grep -q PONG; do
+                  echo "Waiting for $HOST..."
+                  sleep 2
+                done
+                NODES="$NODES ${HOST}:6379"
+              done
+              if redis-cli -h scheduler-idemp-redis-0.scheduler-idemp-redis-headless -p 6379 cluster info | grep -q "cluster_state:ok"; then
+                echo "scheduler-idemp-redis Cluster already initialized."
+                exit 0
+              fi
+              echo "Creating 6-node scheduler-idemp-redis Cluster (3 primaries + 3 replicas):$NODES"
+              redis-cli --cluster create $NODES --cluster-replicas 1 --cluster-yes

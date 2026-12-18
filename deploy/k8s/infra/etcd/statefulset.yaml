@@ -1,0 +1,56 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: etcd
+  namespace: scheduler
+spec:
+  serviceName: etcd-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: etcd
+  template:
+    metadata:
+      labels:
+        app: etcd
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: etcd
+      containers:
+        - name: etcd
+          image: quay.io/coreos/etcd:v3.5.16
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command:
+            - /bin/sh
+            - -c
+            - |
+              exec etcd \
+                --name="${POD_NAME}" \
+                --data-dir=/var/run/etcd/default.etcd \
+                --listen-peer-urls=http://0.0.0.0:2380 \
+                --listen-client-urls=http://0.0.0.0:2379 \
+                --initial-advertise-peer-urls="http://${POD_NAME}.etcd-headless:2380" \
+                --advertise-client-urls="http://${POD_NAME}.etcd-headless:2379" \
+                --initial-cluster="etcd-0=http://etcd-0.etcd-headless:2380,etcd-1=http://etcd-1.etcd-headless:2380,etcd-2=http://etcd-2.etcd-headless:2380" \
+                --initial-cluster-token=scheduler-etcd-cluster \
+                --initial-cluster-state=new
+          ports:
+            - name: client
+              containerPort: 2379
+            - name: peer
+              containerPort: 2380
+          readinessProbe:
+            exec:
+              command: ["etcdctl", "endpoint", "health"]
+            initialDelaySeconds: 3
+            periodSeconds: 5

@@ -1,0 +1,11 @@
+# Purpose: Dummy HTTP/2 downstream endpoint used to verify end-to-end job execution, retries, and circuit-breaker fault injection locally.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-target
+  namespace: scheduler
+spec:
+  selector:
+    app: mock-target
+  ports:
+    - port: 8080

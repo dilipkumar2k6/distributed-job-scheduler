@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: prometheus
+  namespace: scheduler
+spec:
+  serviceName: prometheus-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: prometheus
+      initContainers:
+        - name: render-config
+          image: busybox:1.36
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command:
+            - /bin/sh
+            - -c
+            - sed "s/__POD_NAME__/${POD_NAME}/g" /etc/prometheus-tmpl/prometheus.yml.tmpl > /etc/prometheus-rendered/prometheus.yml
+          volumeMounts:
+            - name: config-tmpl
+              mountPath: /etc/prometheus-tmpl
+            - name: config-rendered
+              mountPath: /etc/prometheus-rendered
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v2.55.1
+          args:
+            - --config.file=/etc/prometheus-rendered/prometheus.yml
+            - --storage.tsdb.retention.time=24h
+          ports:
+            - name: http
+              containerPort: 9090
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: 9090
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          volumeMounts:
+            - name: config-rendered
+              mountPath: /etc/prometheus-rendered
+      volumes:
+        - name: config-tmpl
+          configMap:
+            name: prometheus-config
+        - name: config-rendered
+          emptyDir: {}

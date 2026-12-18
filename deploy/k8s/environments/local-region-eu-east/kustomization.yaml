@@ -1,0 +1,57 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: scheduler-eu-east1
+resources:
+  - rbac.yaml
+  - ../../infra
+  - ../../services/dispatch-worker
+  - ../../services/deferred-forwarder
+  - ../../services/scheduler-coordinator
+  - ../../services/scheduler-node
+  - ../../services/ingress-service
+  - ../../services/recurring-engine
+  - ../../services/control-plane
+  - ../../observability
+patches:
+  - target:
+      kind: Deployment
+    patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value:
+          topology.kubernetes.io/jurisdiction: eu
+          topology.kubernetes.io/region: europe-east1
+  - target:
+      kind: StatefulSet
+    patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value:
+          topology.kubernetes.io/jurisdiction: eu
+          topology.kubernetes.io/region: europe-east1
+  - target:
+      kind: Job
+    patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value:
+          topology.kubernetes.io/jurisdiction: eu
+          topology.kubernetes.io/region: europe-east1
+  - target:
+      kind: Deployment
+      name: ingress-service
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: LOCAL_REGION
+          value: "europe-east1"
+  - target:
+      kind: Deployment
+      name: control-plane
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env
+        value:
+          - name: LOCAL_REGION
+            value: "europe-east1"

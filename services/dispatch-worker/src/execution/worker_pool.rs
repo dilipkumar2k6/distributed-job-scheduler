@@ -1,0 +1,389 @@
+use crate::execution::adapters::{ExecutionAdapter, ExecutionOutcome};
+use crate::execution::claim_check::PayloadResolver;
+use crate::isolation::circuit_breaker::TenantCircuitBreaker;
+use crate::isolation::tenant_semaphore::ConcurrencyPermit;
+use common_types::{
+    compute_error_fingerprint, now_epoch_ms, DeferReason, JobLifecycleState, LifecycleEvent,
+    PriorityTier, TaskExecutionEnvelope, HEADER_DEFER_COUNT, HEADER_DEFER_REASON,
+    HEADER_DELIVER_AFTER_MS, HEADER_ERROR_FINGERPRINT,
+};
+use kafka_kit::producer::DispatchProducer;
+use redis_kit::{FinalizeOutcome, LeaseStore, PreflightOutcome};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use telemetry_kit::WorkerMetrics;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+
+/// Short retries (<= 10s) route through `.deferred`; longer retries (> 10s) call BatchSubmitJobs.
+const SHORT_RETRY_THRESHOLD_MS: u64 = 10_000;
+const LEASE_TTL_MS: u64 = 5_000;
+const TERMINAL_RETENTION_SECS: u64 = 86_400; // 24h default (configurable up to 7d)
+
+#[derive(Clone)]
+pub struct TaskExecutor {
+    pub worker_id: String,
+    pub availability_zone: String,
+    pub tier: PriorityTier,
+    pub lease_store: Arc<dyn LeaseStore>,
+    pub producer: Arc<dyn DispatchProducer>,
+    pub payload_resolver: PayloadResolver,
+    pub adapter: Arc<dyn ExecutionAdapter>,
+    pub circuit_breaker: TenantCircuitBreaker,
+    pub metrics: Arc<WorkerMetrics>,
+    pub ingress_resubmit_url: Option<String>,
+    http_client: reqwest::Client,
+}
+
+impl TaskExecutor {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        worker_id: String,
+        availability_zone: String,
+        tier: PriorityTier,
+        lease_store: Arc<dyn LeaseStore>,
+        producer: Arc<dyn DispatchProducer>,
+        payload_resolver: PayloadResolver,
+        adapter: Arc<dyn ExecutionAdapter>,
+        circuit_breaker: TenantCircuitBreaker,
+        metrics: Arc<WorkerMetrics>,
+        ingress_resubmit_url: Option<String>,
+    ) -> Self {
+        Self {
+            worker_id,
+            availability_zone,
+            tier,
+            lease_store,
+            producer,
+            payload_resolver,
+            adapter,
+            circuit_breaker,
+            metrics,
+            ingress_resubmit_url,
+            http_client: reqwest::Client::new(),
+        }
+    }
+
+    /// Executes a single admitted task end-to-end (holding its `ConcurrencyPermit` until done).
+    pub async fn execute_task(
+        &self,
+        mut env: TaskExecutionEnvelope,
+        defer_count: u32,
+        _permit: ConcurrencyPermit,
+        shutdown_cancel: CancellationToken,
+    ) {
+        let tier_slug = self.tier.as_slug();
+        let e2e_ms = (now_epoch_ms() - env.scheduled_epoch_ms).max(0) as f64;
+        self.metrics
+            .dispatch_e2e_latency_ms
+            .with_label_values(&[tier_slug, &self.availability_zone])
+            .observe(e2e_ms);
+
+        // 1. Atomic Redis pre-flight (cancelled? / terminal duplicate? / acquire lease + INCR fence)
+        let preflight = match self
+            .lease_store
+            .preflight_and_acquire(
+                &env.job_id,
+                &env.tenant_id,
+                &env.idempotency_key,
+                &self.worker_id,
+                LEASE_TTL_MS,
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                warn!(job_id = %env.job_id, error = %e, "redis preflight error; deferring");
+                self.deflect_to_deferred(&env, defer_count + 1, 500, DeferReason::LeaseContention)
+                    .await;
+                return;
+            }
+        };
+
+        let fencing_token = match preflight {
+            PreflightOutcome::SkipCancelled => {
+                self.metrics
+                    .redis_preflight_outcome_total
+                    .with_label_values(&[tier_slug, "cancelled"])
+                    .inc();
+                self.emit_lifecycle(&env, JobLifecycleState::Cancelled, 0, None, None)
+                    .await;
+                return;
+            }
+            PreflightOutcome::SkipDuplicate => {
+                self.metrics
+                    .redis_preflight_outcome_total
+                    .with_label_values(&[tier_slug, "duplicate"])
+                    .inc();
+                debug!(job_id = %env.job_id, "skipping already-terminal duplicate delivery");
+                return;
+            }
+            PreflightOutcome::LeaseContention => {
+                self.metrics
+                    .redis_preflight_outcome_total
+                    .with_label_values(&[tier_slug, "contention"])
+                    .inc();
+                self.metrics
+                    .tenant_deflections_total
+                    .with_label_values(&[tier_slug, &env.tenant_id, "lease_contention"])
+                    .inc();
+                self.deflect_to_deferred(&env, defer_count + 1, 500, DeferReason::LeaseContention)
+                    .await;
+                return;
+            }
+            PreflightOutcome::Acquired { fencing_token } => {
+                self.metrics
+                    .redis_preflight_outcome_total
+                    .with_label_values(&[tier_slug, "acquired"])
+                    .inc();
+                fencing_token
+            }
+        };
+
+        // 2. Spawn 1.5s CAS heartbeat task; if lease is lost (zombie), immediately cancel execution!
+        let exec_cancel = shutdown_cancel.child_token();
+        let hb_cancel = exec_cancel.clone();
+        let hb_done = CancellationToken::new();
+        let hb_stop = hb_done.clone();
+        let hb_store = self.lease_store.clone();
+        let hb_job = env.job_id.clone();
+        let hb_worker = self.worker_id.clone();
+        let hb_metrics = self.metrics.clone();
+        let hb_cadence_ms = env.execution_target.heartbeat_cadence_ms.clamp(200, 3_000);
+
+        let hb_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(hb_cadence_ms));
+            ticker.tick().await; // skip immediate tick
+            loop {
+                tokio::select! {
+                    _ = hb_stop.cancelled() => break,
+                    _ = ticker.tick() => {
+                        match hb_store.renew_lease_cas(&hb_job, &hb_worker, fencing_token, LEASE_TTL_MS).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                warn!(job_id = %hb_job, token = fencing_token, "CAS heartbeat rejected — cancelling zombie execution");
+                                hb_metrics.lease_fencing_rejections_total.with_label_values(&[tier_slug]).inc();
+                                hb_cancel.cancel();
+                                break;
+                            }
+                            Err(e) => {
+                                warn!(job_id = %hb_job, error = %e, "heartbeat renewal transient error");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // 3. Resolve payload (<=2KB inline fast path or >2KB S3/MinIO Claim-Check + LRU)
+        let payload = match self.payload_resolver.resolve(&env.payload_descriptor).await {
+            Ok(p) => p,
+            Err(e) => {
+                hb_done.cancel();
+                let _ = hb_handle.await;
+                let fp = compute_error_fingerprint("CLAIM_CHECK_ERROR", &e.to_string());
+                self.route_to_dlq(&env, fencing_token, &fp, &e.to_string())
+                    .await;
+                return;
+            }
+        };
+
+        // 4. Invoke pluggable execution adapter
+        let outcome = self.adapter.execute(&env, payload, exec_cancel.clone()).await;
+
+        hb_done.cancel();
+        let _ = hb_handle.await;
+
+        // 5. Handle outcome + zombie-safe Redis finalization (zero ScyllaDB writes)
+        match outcome {
+            ExecutionOutcome::Success => {
+                self.circuit_breaker.record(&env.tenant_id, true);
+                match self
+                    .lease_store
+                    .finalize_terminal_cas(
+                        &env.job_id,
+                        &env.tenant_id,
+                        &env.idempotency_key,
+                        &self.worker_id,
+                        fencing_token,
+                        "COMPLETED",
+                        TERMINAL_RETENTION_SECS,
+                    )
+                    .await
+                {
+                    Ok(FinalizeOutcome::Committed) => {
+                        self.emit_lifecycle(&env, JobLifecycleState::Completed, fencing_token, None, None)
+                            .await;
+                    }
+                    Ok(FinalizeOutcome::FencingRejected) => {
+                        self.metrics
+                            .lease_fencing_rejections_total
+                            .with_label_values(&[tier_slug])
+                            .inc();
+                        warn!(job_id = %env.job_id, token = fencing_token, "zombie finalization rejected by Redis fencing");
+                    }
+                    Err(e) => {
+                        warn!(job_id = %env.job_id, error = %e, "failed to finalize COMPLETED in Redis");
+                    }
+                }
+            }
+            ExecutionOutcome::TransientError {
+                reason,
+                retry_after_ms,
+            } => {
+                self.circuit_breaker.record(&env.tenant_id, false);
+
+                if env.retry_count + 1 >= env.retry_policy.max_attempts {
+                    let fp = compute_error_fingerprint("MAX_RETRIES_EXCEEDED", &reason);
+                    self.route_to_dlq(&env, fencing_token, &fp, &reason).await;
+                } else {
+                    let _ = self
+                        .lease_store
+                        .release_lease_cas(&env.job_id, &self.worker_id, fencing_token)
+                        .await;
+                    let backoff_ms = env
+                        .retry_policy
+                        .next_backoff_ms(env.retry_count, retry_after_ms);
+                    env.retry_count += 1;
+                    self.emit_lifecycle(
+                        &env,
+                        JobLifecycleState::Retrying,
+                        fencing_token,
+                        None,
+                        Some(reason),
+                    )
+                    .await;
+
+                    if backoff_ms <= SHORT_RETRY_THRESHOLD_MS || self.ingress_resubmit_url.is_none()
+                    {
+                        self.deflect_to_deferred(
+                            &env,
+                            defer_count + 1,
+                            backoff_ms,
+                            DeferReason::TransientRetry,
+                        )
+                        .await;
+                    } else if let Some(ref url) = self.ingress_resubmit_url {
+                        env.scheduled_epoch_ms = now_epoch_ms() + backoff_ms as i64;
+                        if let Err(e) = self.http_client.post(url).json(&env).send().await {
+                            warn!(job_id = %env.job_id, error = %e, "BatchSubmitJobs retry failed; falling back to .deferred");
+                            self.deflect_to_deferred(
+                                &env,
+                                defer_count + 1,
+                                backoff_ms,
+                                DeferReason::TransientRetry,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            ExecutionOutcome::NonRetryableError { category, reason } => {
+                let fp = compute_error_fingerprint(&category, &reason);
+                self.route_to_dlq(&env, fencing_token, &fp, &reason).await;
+            }
+        }
+    }
+
+    pub async fn deflect_to_deferred(
+        &self,
+        env: &TaskExecutionEnvelope,
+        next_defer_count: u32,
+        delay_ms: u64,
+        reason: DeferReason,
+    ) {
+        let deliver_after = now_epoch_ms() + delay_ms as i64;
+        let mut headers = HashMap::new();
+        headers.insert(
+            HEADER_DELIVER_AFTER_MS.to_string(),
+            deliver_after.to_string(),
+        );
+        headers.insert(HEADER_DEFER_COUNT.to_string(), next_defer_count.to_string());
+        headers.insert(
+            HEADER_DEFER_REASON.to_string(),
+            reason.as_str().to_string(),
+        );
+        if let Ok(bytes) = serde_json::to_vec(env) {
+            if let Err(e) = self
+                .producer
+                .send(&self.tier.deferred_topic(), &env.job_id, &bytes, &headers)
+                .await
+            {
+                warn!(job_id = %env.job_id, error = %e, "failed to produce to .deferred topic");
+            }
+        }
+    }
+
+    pub async fn route_to_dlq(
+        &self,
+        env: &TaskExecutionEnvelope,
+        fencing_token: u64,
+        fingerprint: &str,
+        error_msg: &str,
+    ) {
+        let _ = self
+            .lease_store
+            .finalize_terminal_cas(
+                &env.job_id,
+                &env.tenant_id,
+                &env.idempotency_key,
+                &self.worker_id,
+                fencing_token,
+                "DEAD_LETTERED",
+                TERMINAL_RETENTION_SECS,
+            )
+            .await;
+
+        let mut headers = HashMap::new();
+        headers.insert(HEADER_ERROR_FINGERPRINT.to_string(), fingerprint.to_string());
+        if let Ok(bytes) = serde_json::to_vec(env) {
+            let _ = self
+                .producer
+                .send(&self.tier.dlq_topic(), &env.job_id, &bytes, &headers)
+                .await;
+        }
+        self.metrics
+            .dlq_routed_total
+            .with_label_values(&[self.tier.as_slug(), &env.tenant_id, fingerprint])
+            .inc();
+        self.emit_lifecycle(
+            env,
+            JobLifecycleState::DeadLettered,
+            fencing_token,
+            Some(fingerprint.to_string()),
+            Some(error_msg.to_string()),
+        )
+        .await;
+    }
+
+    pub async fn emit_lifecycle(
+        &self,
+        env: &TaskExecutionEnvelope,
+        state: JobLifecycleState,
+        fencing_token: u64,
+        error_fingerprint: Option<String>,
+        error_message: Option<String>,
+    ) {
+        let event = LifecycleEvent::new(
+            env,
+            state,
+            &self.worker_id,
+            fencing_token,
+            &self.availability_zone,
+            error_fingerprint,
+            error_message,
+        );
+        if let Ok(bytes) = serde_json::to_vec(&event) {
+            let _ = self
+                .producer
+                .send(
+                    PriorityTier::lifecycle_topic(),
+                    &env.job_id,
+                    &bytes,
+                    &HashMap::new(),
+                )
+                .await;
+        }
+    }
+}

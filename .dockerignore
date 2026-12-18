@@ -1,0 +1,7 @@
+assets/
+*.docx
+*.md
+.agents/
+target/
+.git/
+us-east-1*

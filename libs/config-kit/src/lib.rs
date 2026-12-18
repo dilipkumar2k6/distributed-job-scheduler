@@ -1,0 +1,152 @@
+use common_types::PartitionClass;
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{debug, warn};
+
+/// Dynamic regional policy snapshot pushed from etcd Config Store (no pod restart required).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DynamicPolicySnapshot {
+    /// Per-tenant custom `max_inflight_per_tenant` overrides (e.g., up to 100% on dedicated pods).
+    #[serde(default)]
+    pub tenant_inflight_overrides: std::collections::HashMap<String, usize>,
+    /// Partition ID -> (PartitionClass, optional pinned tenant_id for Dedicated partitions).
+    #[serde(default)]
+    pub partition_classes: std::collections::HashMap<i32, PartitionBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartitionBinding {
+    pub class: PartitionClass,
+    #[serde(default)]
+    pub dedicated_tenant_id: Option<String>,
+}
+
+/// Thread-safe runtime view of dynamic etcd policies for a worker pod.
+#[derive(Clone)]
+pub struct DynamicConfigStore {
+    default_tenant_cap: usize,
+    max_worker_cap: usize,
+    tenant_caps: Arc<DashMap<String, usize>>,
+    partitions: Arc<DashMap<i32, PartitionBinding>>,
+}
+
+impl DynamicConfigStore {
+    pub fn new(default_tenant_cap: usize, max_worker_cap: usize) -> Self {
+        Self {
+            default_tenant_cap,
+            max_worker_cap,
+            tenant_caps: Arc::new(DashMap::new()),
+            partitions: Arc::new(DashMap::new()),
+        }
+    }
+
+    pub fn apply_snapshot(&self, snap: DynamicPolicySnapshot) {
+        self.tenant_caps.clear();
+        for (tenant, cap) in snap.tenant_inflight_overrides {
+            self.tenant_caps.insert(tenant, cap.min(self.max_worker_cap));
+        }
+        self.partitions.clear();
+        for (part, binding) in snap.partition_classes {
+            self.partitions.insert(part, binding);
+        }
+    }
+
+    pub fn set_tenant_cap(&self, tenant_id: impl Into<String>, cap: usize) {
+        self.tenant_caps
+            .insert(tenant_id.into(), cap.min(self.max_worker_cap));
+    }
+
+    pub fn set_dedicated_partition(&self, partition: i32, tenant_id: impl Into<String>) {
+        self.partitions.insert(
+            partition,
+            PartitionBinding {
+                class: PartitionClass::Dedicated,
+                dedicated_tenant_id: Some(tenant_id.into()),
+            },
+        );
+    }
+
+    pub fn tenant_cap(&self, tenant_id: &str) -> usize {
+        self.tenant_caps
+            .get(tenant_id)
+            .map(|v| *v)
+            .unwrap_or(self.default_tenant_cap)
+    }
+
+    pub fn partition_class(&self, partition: i32, header_hint: Option<&str>) -> PartitionClass {
+        if let Some(binding) = self.partitions.get(&partition) {
+            return binding.class;
+        }
+        match header_hint.map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("dedicated") => PartitionClass::Dedicated,
+            _ => PartitionClass::Shared,
+        }
+    }
+
+    pub fn dedicated_tenant_for(&self, partition: i32) -> Option<String> {
+        self.partitions
+            .get(&partition)
+            .and_then(|b| b.dedicated_tenant_id.clone())
+    }
+
+    /// Background poller against regional etcd HTTP gateway (`/v3/kv/range` or JSON config URL).
+    pub fn spawn_etcd_poller(
+        self,
+        endpoint_url: String,
+        poll_interval: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap_or_default();
+            let mut ticker = tokio::time::interval(poll_interval);
+            loop {
+                ticker.tick().await;
+                match client.get(&endpoint_url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        match resp.json::<DynamicPolicySnapshot>().await {
+                            Ok(snap) => {
+                                debug!("applied dynamic etcd policy snapshot");
+                                self.apply_snapshot(snap);
+                            }
+                            Err(e) => warn!(error = %e, "failed to parse etcd policy snapshot"),
+                        }
+                    }
+                    Ok(resp) => {
+                        debug!(status = %resp.status(), "etcd policy endpoint non-200; retaining cached policy");
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "etcd policy poll failed; retaining cached policy");
+                    }
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_overrides_clamp_to_worker_cap_and_classify_partitions() {
+        let store = DynamicConfigStore::new(100, 500);
+        assert_eq!(store.tenant_cap("small-tenant"), 100);
+        store.set_tenant_cap("anchor-payments", 999);
+        assert_eq!(store.tenant_cap("anchor-payments"), 500);
+        assert_eq!(store.partition_class(7, None), PartitionClass::Shared);
+        assert_eq!(
+            store.partition_class(7, Some("dedicated")),
+            PartitionClass::Dedicated
+        );
+        store.set_dedicated_partition(42, "anchor-payments");
+        assert_eq!(store.partition_class(42, None), PartitionClass::Dedicated);
+        assert_eq!(
+            store.dedicated_tenant_for(42).as_deref(),
+            Some("anchor-payments")
+        );
+    }
+}

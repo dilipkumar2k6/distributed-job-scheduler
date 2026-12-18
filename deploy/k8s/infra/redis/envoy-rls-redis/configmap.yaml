@@ -1,0 +1,17 @@
+# Purpose: 6-node 3-AZ envoy-rls-redis Cluster (3 primaries + 3 cross-AZ replicas, Section 12.1.7) for Envoy Rate Limit Service (RLS) per-tenant sliding-window quota and burst counters.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: envoy-rls-redis-config
+  namespace: scheduler
+data:
+  redis.conf: |
+    port 6379
+    cluster-enabled yes
+    cluster-config-file /data/nodes.conf
+    cluster-node-timeout 2000
+    cluster-preferred-endpoint-type hostname
+    appendonly yes
+    appendfsync everysec
+    protected-mode no
+    dir /data

@@ -1,0 +1,120 @@
+# Lightweight Stateless Delay-Forwarders (2 pods/tier, zero execution adapters or Redis leases)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: deferred-forwarder-tier0
+  namespace: scheduler
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: deferred-forwarder-tier0
+  template:
+    metadata:
+      labels:
+        app: deferred-forwarder-tier0
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9092"
+    spec:
+      containers:
+        - name: deferred-forwarder
+          image: scheduler/deferred-forwarder:local
+          env:
+            - name: WORKER_TIER
+              value: "tier0"
+            - name: KAFKA_BROKERS
+              value: "kafka-bulk-headless:9092"
+            - name: WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - containerPort: 9092
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: deferred-forwarder-tier1
+  namespace: scheduler
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: deferred-forwarder-tier1
+  template:
+    metadata:
+      labels:
+        app: deferred-forwarder-tier1
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9092"
+    spec:
+      containers:
+        - name: deferred-forwarder
+          image: scheduler/deferred-forwarder:local
+          env:
+            - name: WORKER_TIER
+              value: "tier1"
+            - name: KAFKA_BROKERS
+              value: "kafka-bulk-headless:9092"
+            - name: WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - containerPort: 9092
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: deferred-forwarder-tier2
+  namespace: scheduler
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: deferred-forwarder-tier2
+  template:
+    metadata:
+      labels:
+        app: deferred-forwarder-tier2
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9092"
+    spec:
+      containers:
+        - name: deferred-forwarder
+          image: scheduler/deferred-forwarder:local
+          env:
+            - name: WORKER_TIER
+              value: "tier2"
+            - name: KAFKA_BROKERS
+              value: "kafka-bulk-headless:9092"
+            - name: WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - containerPort: 9092
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"

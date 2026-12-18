@@ -1,0 +1,90 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka-realtime
+  namespace: scheduler
+spec:
+  serviceName: kafka-realtime-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: kafka-realtime
+  template:
+    metadata:
+      labels:
+        app: kafka-realtime
+    spec:
+      serviceAccountName: rack-resolver
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: kafka-realtime
+      initContainers:
+        - name: resolve-az-rack
+          image: curlimages/curl:8.11.0
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          command:
+            - /bin/sh
+            - -c
+            - |
+              TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+              ZONE=$(curl -sS --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+                -H "Authorization: Bearer ${TOKEN}" \
+                "https://kubernetes.default.svc/api/v1/nodes/${NODE_NAME}" \
+                | sed -n 's/.*"topology.kubernetes.io\/zone"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+              echo "${ZONE:-${NODE_NAME}}" > /var/run/rack/zone
+              echo "Resolved broker.rack=$(cat /var/run/rack/zone) for node ${NODE_NAME}"
+          volumeMounts:
+            - name: rack-info
+              mountPath: /var/run/rack
+      containers:
+        - name: kafka-realtime
+          image: apache/kafka:3.8.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              export KAFKA_NODE_ID="${POD_NAME##*-}"
+              export KAFKA_BROKER_RACK="$(cat /var/run/rack/zone)"
+              export KAFKA_ADVERTISED_LISTENERS="PLAINTEXT://${POD_NAME}.kafka-realtime-headless:9092"
+              exec /etc/kafka/docker/run
+          ports:
+            - containerPort: 9092
+            - containerPort: 9093
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: KAFKA_PROCESS_ROLES
+              value: "broker,controller"
+            - name: KAFKA_CONTROLLER_QUORUM_VOTERS
+              value: "0@kafka-realtime-0.kafka-realtime-headless:9093,1@kafka-realtime-1.kafka-realtime-headless:9093,2@kafka-realtime-2.kafka-realtime-headless:9093"
+            - name: KAFKA_LISTENERS
+              value: "PLAINTEXT://:9092,CONTROLLER://:9093"
+            - name: KAFKA_CONTROLLER_LISTENER_NAMES
+              value: "CONTROLLER"
+            - name: KAFKA_INTER_BROKER_LISTENER_NAME
+              value: "PLAINTEXT"
+            - name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR
+              value: "3"
+            - name: KAFKA_MIN_INSYNC_REPLICAS
+              value: "2"
+            - name: KAFKA_REPLICA_SELECTOR_CLASS
+              value: "org.apache.kafka.common.replica.RackAwareReplicaSelector"
+            - name: CLUSTER_ID
+              value: "MkU3OEVBNTcwNTJENDM2Qk"
+          volumeMounts:
+            - name: rack-info
+              mountPath: /var/run/rack
+      volumes:
+        - name: rack-info
+          emptyDir: {}

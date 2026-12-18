@@ -1,0 +1,94 @@
+syntax = "proto3";
+
+// Major API version namespace (AIP-185).
+package scheduler.v1;
+
+// Zonal Scheduler Coordinator control-plane RPCs (`:50052`) supervising Scheduler Node pods.
+// Backed by 3-AZ etcd Raft leader election, ScyllaDB Paxos LWT `shard_leases`, and Envoy Delta-xDS.
+service SchedulerCoordinatorService {
+  // Registers a newly started Scheduler Node pod in the Coordinator's live membership table
+  // and returns any initial virtual shard assignments.
+  rpc RegisterSchedulerNode(RegisterSchedulerNodeRequest) returns (RegisterSchedulerNodeResponse);
+
+  // 500ms liveness & load heartbeat sent by each Scheduler Node. Missing 3 heartbeats (> 1,500ms)
+  // triggers Coordinator failover (τ -> τ + 1) and local node monotonic watchdog self-revocation.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+
+  // Confirms that a Scheduler Node finished rehydrating a newly assigned shard from ScyllaDB
+  // and transitioned it from LOADING to ACTIVE.
+  rpc ShardAssignedAck(ShardAssignedAckRequest) returns (ShardAssignedAckResponse);
+
+  // Marks a Scheduler Node as draining for planned maintenance / rolling upgrades and migrates
+  // all of its owned shards cross-AZ with bumped fencing tokens (τ -> τ + 1).
+  rpc DrainNode(DrainNodeRequest) returns (DrainNodeResponse);
+}
+
+// Initial registration payload sent when a Scheduler Node pod boots.
+message RegisterSchedulerNodeRequest {
+  string node_id = 1;           // Unique pod/node identifier (e.g., Kubernetes metadata.name)
+  string availability_zone = 2; // Cloud AZ label (e.g., "us-central1-a") for cross-AZ anti-affinity
+  string endpoint = 3;          // Internal gRPC/HTTP staging endpoint (e.g., "10.24.1.42:50051")
+}
+
+// Authoritative ownership descriptor for a single virtual compute shard.
+message ShardAssignment {
+  string shard_id = 1;        // Virtual shard identifier within this Coordinator group's range
+  uint64 fencing_token = 2;   // Strictly monotonic epoch token (τ) committed via ScyllaDB Paxos LWT
+  string active_node = 3;     // Currently assigned owner Scheduler Node ID
+  string active_endpoint = 4; // Network endpoint of active_node pushed to Envoy via Delta-xDS
+}
+
+// Registration response identifying the active Coordinator leader and initial shard ownership.
+message RegisterSchedulerNodeResponse {
+  bool accepted = 1;                               // True if registered with the active group leader
+  string leader_id = 2;                            // Active leader ID (used to redirect if sent to a standby)
+  repeated ShardAssignment initial_assignments = 3; // Shards immediately assigned to this node
+}
+
+// Real-time load telemetry piggybacked on every 500ms Heartbeat for bin-packing & rebalancing.
+message NodeLoadMetrics {
+  uint32 active_shards = 1;    // Number of shards currently in ACTIVE state on this node
+  uint64 wheel_task_count = 2; // Total tasks currently staged in this node's Hierarchical Timing Wheel
+  double cpu_utilization = 3;  // Normalized CPU utilization (0.0 - 1.0)
+  double dispatch_qps = 4;     // Recent outbound Kafka dispatch rate (tasks/sec)
+}
+
+// 500ms liveness heartbeat from a Scheduler Node to its Zonal Coordinator.
+message HeartbeatRequest {
+  string node_id = 1;                         // Reporting Scheduler Node ID
+  string availability_zone = 2;               // Reporting node's Availability Zone
+  repeated ShardAssignment active_shards = 3; // Shards the node currently believes it owns
+  NodeLoadMetrics load = 4;                   // Current CPU, memory/wheel, and QPS load metrics
+}
+
+// Coordinator heartbeat ACK driving the node's 1,500ms monotonic watchdog and shard diffs.
+message HeartbeatResponse {
+  bool lease_renewed = 1;                       // True iff Coordinator still considers this node healthy
+  int64 server_time_ms = 2;                     // Coordinator wall-clock timestamp (for clock-skew monitoring)
+  repeated ShardAssignment newly_assigned = 3;  // New shards this node must rehydrate and take over
+  repeated string revoked_shard_ids = 4;        // Shards this node must immediately stop firing and drop
+}
+
+// Confirmation sent once a Scheduler Node completes < 2s crash-recovery rehydration for a shard.
+message ShardAssignedAckRequest {
+  string node_id = 1;       // Confirming Scheduler Node ID
+  string shard_id = 2;      // Rehydrated virtual shard ID
+  uint64 fencing_token = 3; // Fencing token (τ) under which the shard was rehydrated
+}
+
+// Acknowledgement of ShardAssignedAckRequest.
+message ShardAssignedAckResponse {
+  bool acknowledged = 1; // True if Coordinator confirmed the shard transition to ACTIVE
+}
+
+// Maintenance drain request (typically triggered by SIGTERM preStop hook or operator).
+message DrainNodeRequest {
+  string node_id = 1; // Target Scheduler Node ID to drain gracefully
+  string reason = 2;  // Human-readable audit reason (e.g., "rolling-upgrade", "node-cordon")
+}
+
+// Confirmation that graceful shard migration has started for a draining node.
+message DrainNodeResponse {
+  bool draining_started = 1;        // True if node was marked draining and migrations initiated
+  uint32 migrating_shard_count = 2; // Total number of shards being handed off to surviving nodes
+}

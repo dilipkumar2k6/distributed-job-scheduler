@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+// Major API version namespace (AIP-185).
+package scheduler.v1;
+
+import "scheduler/v1/envelope.proto";
+
+// Internal gRPC contract hosted by Unified Scheduler Node pods (`:50051`).
+// Called by Ingress (via Envoy Delta-xDS smart LB) for Band 2/3 staging & Phase 2 eviction,
+// and by the Scheduler Coordinator for graceful maintenance handoffs.
+service InternalStagingService {
+  // Pushes a batch of Band 2 (< 60s) or Band 3 (1m-1h) tasks directly into the owning
+  // Scheduler Node's Hierarchical Timing Wheel, guarded by the shard's monotonic fencing token.
+  rpc StageTaskBatch(StageTaskBatchRequest) returns (StageTaskBatchResponse);
+
+  // Initiates graceful maintenance draining on a shard: finishes the current second,
+  // flushes the final Paxos LWT watermark to ScyllaDB, and revokes local ownership.
+  rpc PrepareHandoff(PrepareHandoffRequest) returns (PrepareHandoffResponse);
+
+  // Phase 2 Cancellation: O(1) eviction of a cancelled job from the Scheduler Node's RAM wheel
+  // so it never fires onto Kafka.
+  rpc EvictFromWheel(EvictFromWheelRequest) returns (EvictFromWheelResponse);
+}
+
+// Batched hot-push request routed by Envoy Delta-xDS using x-virtual-shard-id.
+message StageTaskBatchRequest {
+  string shard_id = 1;                       // Target virtual_shard_id owned by the destination Scheduler Node
+  uint64 shard_fencing_token = 2;            // Expected monotonic fencing token (τ) from Envoy xDS routing table
+  repeated TaskExecutionEnvelope tasks = 3;  // Tasks to insert via O(1) per-shard insert_if_absent() dedup
+}
+
+// Outcome of a StageTaskBatch RPC, including self-healing owner hints on stale routes.
+message StageTaskBatchResponse {
+  uint32 accepted_count = 1;     // Number of newly staged tasks inserted into the timing wheel
+  uint32 deduplicated_count = 2; // Number of tasks skipped because job_id was already staged in RAM
+  bool stale_fencing_token = 3;  // True if request token < shard's active token or node no longer owns shard
+  string current_owner_hint = 4; // Best-known current owner node_id (from shard_leases) for fast retry
+  uint64 current_token_hint = 5; // Best-known current fencing token (τ) for fast retry
+}
+
+// Graceful maintenance handoff request issued before Coordinator migrates a shard.
+message PrepareHandoffRequest {
+  string shard_id = 1;              // Virtual shard to drain cleanly
+  uint64 current_fencing_token = 2; // Current fencing token (τ) confirming authority to drain
+}
+
+// Confirmation that a shard has finished draining and flushed its final durable watermark.
+message PrepareHandoffResponse {
+  bool drained = 1;             // True once the current second finished and local ownership was revoked
+  int64 final_watermark_ms = 2; // Final Paxos LWT watermark committed to ScyllaDB shard_progress
+}
+
+// Phase 2 cancellation eviction request sent to the owning Scheduler Node.
+message EvictFromWheelRequest {
+  string shard_id = 1; // Virtual shard owning the job
+  string job_id = 2;   // Specific job_id to evict from the wheel payload table and dedup set
+}
+
+// Confirmation of in-memory wheel eviction.
+message EvictFromWheelResponse {
+  bool evicted = 1; // True if the job was present in RAM and evicted; false if already fired or cold
+}

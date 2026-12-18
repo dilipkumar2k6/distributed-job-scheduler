@@ -1,0 +1,11 @@
+# Purpose: Local S3-compatible object store serving > 2KB Claim-Check job payloads resolved on demand by workers.
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  namespace: scheduler
+spec:
+  selector:
+    app: minio
+  ports:
+    - port: 9000

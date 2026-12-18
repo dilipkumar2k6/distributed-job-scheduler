@@ -1,0 +1,5 @@
+# Purpose: Isolates all scheduler infrastructure and worker workloads into a dedicated Kubernetes namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: scheduler

@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: etcd
+  namespace: scheduler
+spec:
+  selector:
+    app: etcd
+  ports:
+    - name: client
+      port: 2379

@@ -1,0 +1,39 @@
+syntax = "proto3";
+
+// Major API version namespace (AIP-185).
+package scheduler.v1;
+
+import "scheduler/v1/envelope.proto";
+
+// Unified job state machine emitted onto Kafka `jobs.events.lifecycle` by Ingress,
+// Scheduler Nodes, Workers, and Control Plane so dashboard queries never touch hot paths.
+enum JobLifecycleState {
+  JOB_LIFECYCLE_STATE_UNSPECIFIED = 0; // Default unset value
+  SUBMITTED = 1;                       // Accepted by Ingress BatchSubmitJobs
+  STAGED = 2;                          // Loaded into a Scheduler Node Hierarchical Timing Wheel
+  DISPATCHED = 3;                      // Fired from Timing Wheel onto Kafka jobs.dispatch.<tier>
+  EXECUTING = 4;                       // Worker acquired atomic scheduler-idemp-redis lease and invoked target
+  COMPLETED = 5;                       // Terminal success committed via CAS in scheduler-idemp-redis
+  RETRYING = 6;                        // Transient failure deflected to jobs.dispatch.<tier>.deferred with backoff
+  FAILED = 7;                          // Terminal non-retryable failure (e.g., HTTP 400/404)
+  DEAD_LETTERED = 8;                   // Routed to jobs.dlq.<tier> after exhausting max_attempts or poison-pill
+  CANCELLED = 9;                       // Revoked via 4-Phase Distributed Job Cancellation Protocol
+  REPLAYED = 10;                       // Re-enqueued from DLQ back to active dispatch by Control Plane operator
+}
+
+// Immutable audit & observability event published to `jobs.events.lifecycle` for every state transition.
+message LifecycleEvent {
+  string event_id = 1;            // Unique UUIDv7 event identifier for idempotent downstream indexing
+  string job_id = 2;              // Job identifier this state transition belongs to
+  string tenant_id = 3;           // Owning tenant identifier (partition/filter key in Control Plane store)
+  string idempotency_key = 4;     // Client business key for end-to-end correlation
+  PriorityTier priority_tier = 5; // Effective priority tier (used for per-tier SLO & analytics breakdown)
+  JobLifecycleState state = 6;    // New lifecycle state entered by the job
+  int64 event_epoch_ms = 7;       // Event timestamp in Unix epoch milliseconds (UTC)
+  string worker_id = 8;           // Emitting service/pod ID (ingress, scheduler-node, worker, or control-plane)
+  uint64 fencing_token = 9;       // Monotonic worker or shard fencing token active at the time of this event
+  uint32 attempt = 10;            // 1-based execution attempt number
+  string error_fingerprint = 11;  // Deterministic SHA-256 error group hash (populated on RETRYING/FAILED/DLQ)
+  string error_message = 12;      // Truncated diagnostic error detail for DLQ triage
+  string availability_zone = 13;  // Cloud AZ where the emitting pod ran (for zonal SLI/SLO attribution)
+}

@@ -1,0 +1,17 @@
+# Purpose: 6-node 3-AZ scheduler-idemp-redis Cluster (3 primaries + 3 cross-AZ replicas, Section 12.1.7) for atomic execution leases, monotonic fencing tokens, cancellation tombstones, and terminal idempotency barriers. (envoy-rls-redis & scheduler-edge-redis will be added with the Envoy Ingress tier.)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: scheduler-idemp-redis-config
+  namespace: scheduler
+data:
+  redis.conf: |
+    port 6379
+    cluster-enabled yes
+    cluster-config-file /data/nodes.conf
+    cluster-node-timeout 2000
+    cluster-preferred-endpoint-type hostname
+    appendonly yes
+    appendfsync everysec
+    protected-mode no
+    dir /data

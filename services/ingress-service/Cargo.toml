@@ -1,0 +1,27 @@
+[package]
+name = "ingress-service"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+common-types = { workspace = true }
+scylla-kit = { workspace = true }
+kafka-kit = { workspace = true }
+redis-kit = { workspace = true }
+telemetry-kit = { workspace = true }
+scheduler-coordinator = { path = "../scheduler-coordinator" }
+scheduler-node = { path = "../scheduler-node" }
+tokio = { workspace = true }
+axum = { workspace = true }
+dashmap = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }

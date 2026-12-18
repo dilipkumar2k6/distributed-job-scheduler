@@ -1,0 +1,13 @@
+# Purpose: Regional 3-AZ ScyllaDB cluster headless service for scheduled_jobs, shard_leases, and shard_progress Paxos LWTs.
+apiVersion: v1
+kind: Service
+metadata:
+  name: scylla-headless
+  namespace: scheduler
+spec:
+  clusterIP: None
+  selector:
+    app: scylla
+  ports:
+    - name: cql
+      port: 9042

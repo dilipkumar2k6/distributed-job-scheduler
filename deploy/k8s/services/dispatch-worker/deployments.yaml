@@ -1,0 +1,262 @@
+# Tier 0: Dedicated N+1 Worker Fleet (Guaranteed QoS, spread evenly across 3 AZs, KIP-392 local-AZ client.rack)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-dispatch-tier0
+  namespace: scheduler
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: worker-dispatch-tier0
+  template:
+    metadata:
+      labels:
+        app: worker-dispatch-tier0
+        tier: tier0
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9091"
+    spec:
+      serviceAccountName: rack-resolver
+      terminationGracePeriodSeconds: 15
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: worker-dispatch-tier0
+      initContainers:
+        - name: resolve-az-rack
+          image: curlimages/curl:8.11.0
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          command:
+            - /bin/sh
+            - -c
+            - |
+              TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+              ZONE=$(curl -sS --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+                -H "Authorization: Bearer ${TOKEN}" \
+                "https://kubernetes.default.svc/api/v1/nodes/${NODE_NAME}" \
+                | sed -n 's/.*"topology.kubernetes.io\/zone"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+              echo "${ZONE:-${NODE_NAME}}" > /var/run/rack/zone
+          volumeMounts:
+            - name: rack-info
+              mountPath: /var/run/rack
+      containers:
+        - name: dispatch-worker
+          image: scheduler/dispatch-worker:local
+          env:
+            - name: WORKER_TIER
+              value: "tier0"
+            - name: KAFKA_BROKERS
+              value: "kafka-realtime-headless:9092"
+            - name: KAFKA_BULK_BROKERS
+              value: "kafka-bulk-headless:9092"
+            - name: REDIS_URL
+              value: "redis://scheduler-idemp-redis-0.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-1.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-2.scheduler-idemp-redis-headless:6379"
+            - name: S3_GATEWAY_URL
+              value: "http://minio:9000"
+            - name: WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NODE_ZONE_FILE
+              value: "/var/run/rack/zone"
+          ports:
+            - containerPort: 9091
+          volumeMounts:
+            - name: rack-info
+              mountPath: /var/run/rack
+              readOnly: true
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 9091
+            initialDelaySeconds: 2
+            periodSeconds: 5
+      volumes:
+        - name: rack-info
+          emptyDir: {}
+---
+# Tier 1: Fair-Share Work-Conserving WFQ Worker Fleet (3-AZ spread + KIP-392 local-AZ client.rack)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-dispatch-tier1
+  namespace: scheduler
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: worker-dispatch-tier1
+  template:
+    metadata:
+      labels:
+        app: worker-dispatch-tier1
+        tier: tier1
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9091"
+    spec:
+      serviceAccountName: rack-resolver
+      terminationGracePeriodSeconds: 20
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: worker-dispatch-tier1
+      initContainers:
+        - name: resolve-az-rack
+          image: curlimages/curl:8.11.0
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          command:
+            - /bin/sh
+            - -c
+            - |
+              TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+              ZONE=$(curl -sS --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+                -H "Authorization: Bearer ${TOKEN}" \
+                "https://kubernetes.default.svc/api/v1/nodes/${NODE_NAME}" \
+                | sed -n 's/.*"topology.kubernetes.io\/zone"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+              echo "${ZONE:-${NODE_NAME}}" > /var/run/rack/zone
+          volumeMounts:
+            - name: rack-info
+              mountPath: /var/run/rack
+      containers:
+        - name: dispatch-worker
+          image: scheduler/dispatch-worker:local
+          env:
+            - name: WORKER_TIER
+              value: "tier1"
+            - name: KAFKA_BROKERS
+              value: "kafka-bulk-headless:9092"
+            - name: REDIS_URL
+              value: "redis://scheduler-idemp-redis-0.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-1.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-2.scheduler-idemp-redis-headless:6379"
+            - name: S3_GATEWAY_URL
+              value: "http://minio:9000"
+            - name: WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NODE_ZONE_FILE
+              value: "/var/run/rack/zone"
+          ports:
+            - containerPort: 9091
+          volumeMounts:
+            - name: rack-info
+              mountPath: /var/run/rack
+              readOnly: true
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+      volumes:
+        - name: rack-info
+          emptyDir: {}
+---
+# Tier 2: Elastic / Spot Preemptible Worker Fleet (25s SIGTERM grace, 3-AZ spread + KIP-392 local-AZ client.rack)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-dispatch-tier2
+  namespace: scheduler
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: worker-dispatch-tier2
+  template:
+    metadata:
+      labels:
+        app: worker-dispatch-tier2
+        tier: tier2
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9091"
+    spec:
+      serviceAccountName: rack-resolver
+      terminationGracePeriodSeconds: 25
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: worker-dispatch-tier2
+      initContainers:
+        - name: resolve-az-rack
+          image: curlimages/curl:8.11.0
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          command:
+            - /bin/sh
+            - -c
+            - |
+              TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+              ZONE=$(curl -sS --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+                -H "Authorization: Bearer ${TOKEN}" \
+                "https://kubernetes.default.svc/api/v1/nodes/${NODE_NAME}" \
+                | sed -n 's/.*"topology.kubernetes.io\/zone"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+              echo "${ZONE:-${NODE_NAME}}" > /var/run/rack/zone
+          volumeMounts:
+            - name: rack-info
+              mountPath: /var/run/rack
+      containers:
+        - name: dispatch-worker
+          image: scheduler/dispatch-worker:local
+          env:
+            - name: WORKER_TIER
+              value: "tier2"
+            - name: KAFKA_BROKERS
+              value: "kafka-bulk-headless:9092"
+            - name: REDIS_URL
+              value: "redis://scheduler-idemp-redis-0.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-1.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-2.scheduler-idemp-redis-headless:6379"
+            - name: S3_GATEWAY_URL
+              value: "http://minio:9000"
+            - name: WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NODE_ZONE_FILE
+              value: "/var/run/rack/zone"
+          ports:
+            - containerPort: 9091
+          volumeMounts:
+            - name: rack-info
+              mountPath: /var/run/rack
+              readOnly: true
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+      volumes:
+        - name: rack-info
+          emptyDir: {}

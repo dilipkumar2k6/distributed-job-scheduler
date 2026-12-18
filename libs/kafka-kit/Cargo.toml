@@ -1,0 +1,13 @@
+[package]
+name = "kafka-kit"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+common-types.workspace = true
+rdkafka.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+anyhow.workspace = true

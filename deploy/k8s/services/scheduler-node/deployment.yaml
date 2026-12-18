@@ -1,0 +1,76 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: scheduler-node
+  namespace: scheduler
+spec:
+  selector:
+    app: scheduler-node
+  ports:
+    - name: stage
+      port: 50051
+      targetPort: 50051
+    - name: metrics
+      port: 9093
+      targetPort: 9093
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scheduler-node
+  namespace: scheduler
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: scheduler-node
+  template:
+    metadata:
+      labels:
+        app: scheduler-node
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9093"
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: scheduler-node
+      containers:
+        - name: scheduler-node
+          image: scheduler-node:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: SCYLLA_CONTACT_POINTS
+              value: "scylla-0.scylla-headless:9042"
+            - name: REDIS_URL
+              value: "redis://scheduler-idemp-redis-0.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-1.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-2.scheduler-idemp-redis-headless:6379"
+            - name: KAFKA_BROKERS
+              value: "kafka-bulk-headless:9092"
+            - name: KAFKA_REALTIME_BROKERS
+              value: "kafka-realtime-headless:9092"
+          ports:
+            - containerPort: 50051
+              name: stage
+            - containerPort: 9093
+              name: metrics
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 50051
+            initialDelaySeconds: 5
+            periodSeconds: 10

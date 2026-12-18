@@ -1,0 +1,46 @@
+# 5-Region Sovereign Local Kubernetes (kind) Cluster Topology
+# US Sovereign Jurisdiction (3 Regions): us-east1, us-central1, us-west1
+# EU Sovereign Jurisdiction (2 Regions): europe-west1, europe-east1
+# Fronted by Sovereign Envoy Geo-Load Balancer in namespace `geo-edge` (deploy/k8s/geo-lb/).
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: scheduler-sovereign-5region
+nodes:
+  - role: control-plane
+  # --- US Sovereign Jurisdiction (3 Regions) ---
+  - role: worker
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "topology.kubernetes.io/jurisdiction=us,topology.kubernetes.io/region=us-east1,topology.kubernetes.io/zone=us-east1-b"
+  - role: worker
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "topology.kubernetes.io/jurisdiction=us,topology.kubernetes.io/region=us-central1,topology.kubernetes.io/zone=us-central1-a"
+  - role: worker
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "topology.kubernetes.io/jurisdiction=us,topology.kubernetes.io/region=us-west1,topology.kubernetes.io/zone=us-west1-a"
+  # --- EU Sovereign Jurisdiction (2 Regions) ---
+  - role: worker
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "topology.kubernetes.io/jurisdiction=eu,topology.kubernetes.io/region=europe-west1,topology.kubernetes.io/zone=europe-west1-b"
+  - role: worker
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "topology.kubernetes.io/jurisdiction=eu,topology.kubernetes.io/region=europe-east1,topology.kubernetes.io/zone=europe-east1-b"

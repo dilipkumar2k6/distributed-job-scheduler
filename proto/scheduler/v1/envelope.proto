@@ -1,0 +1,68 @@
+syntax = "proto3";
+
+// Major API version namespace (see AIP-185: supports side-by-side v1/v2 coexistence if breaking changes ever arise).
+package scheduler.v1;
+
+// Per-job priority isolation lane (orthogonal to temporal Bands 1-4).
+// Each tier owns isolated Kafka topics (jobs.dispatch.<tier>) and dedicated worker fleets.
+enum PriorityTier {
+  PRIORITY_TIER_UNSPECIFIED = 0; // Default unset value (rejected or defaulted to Tier 1 at ingress)
+  PRIORITY_TIER_0 = 1;           // Mission-Critical Real-Time (P99 < 20ms; 10ms Wheel 0, N+1 headroom)
+  PRIORITY_TIER_1 = 2;           // Standard Asynchronous (P99 < 200ms; 1s Wheel 1, WFQ fair share)
+  PRIORITY_TIER_2 = 3;           // Bulk Batch / Best Effort (P99 < 5s; elastic/spot KEDA worker fleet)
+}
+
+// Protocol adapter selected by the universal dispatch-worker to execute a job downstream.
+enum InvocationType {
+  INVOCATION_TYPE_UNSPECIFIED = 0; // Unset protocol (invalid)
+  HTTP_WEBHOOK = 1;                // Outbound HTTP/2 REST webhook invocation
+  GRPC = 2;                        // Outbound unary gRPC call using grpc_service + grpc_method
+  TENANT_QUEUE = 3;                // Push to a tenant-owned Kafka/SQS/PubSub queue (BYOW pattern)
+  SERVERLESS_CONTAINER = 4;        // Ephemeral sandbox/container execution (e.g. Firecracker/Cloud Run)
+  EVENT_TOPIC = 5;                 // Publish structured event to a downstream Kafka event topic
+}
+
+// Self-describing execution descriptor decoupling "when to run" (scheduler) from "how to run" (worker).
+message ExecutionTarget {
+  InvocationType invocation_type = 1; // Adapter protocol to use (HTTP, gRPC, Queue, Container, Event)
+  string target_endpoint = 2;         // Destination URL, gRPC authority, or topic/queue name
+  string http_method = 3;             // HTTP verb for HTTP_WEBHOOK (default: "POST")
+  string grpc_service = 4;            // Fully qualified gRPC service name (for GRPC invocation_type)
+  string grpc_method = 5;             // gRPC method name (for GRPC invocation_type)
+  string auth_provider = 6;           // Optional auth profile (mTLS, OIDC, HMAC signing secret ref)
+  uint64 timeout_ms = 7;              // Per-attempt downstream execution timeout in milliseconds
+  uint64 heartbeat_cadence_ms = 8;    // Worker Redis lease CAS renewal cadence (default: 1,500ms)
+  string event_schema = 9;            // Optional schema registry ID/name for EVENT_TOPIC payloads
+}
+
+// Dual-mode payload container preventing Kafka/ScyllaDB bloat via the Claim-Check pattern.
+message PayloadDescriptor {
+  bytes inline_payload = 1;   // Raw payload bytes when <= 2KB (92% of jobs; zero extra object-store I/O)
+  string claim_check_uri = 2; // Regional object-store URI (s3:// or gs://) when payload > 2KB
+  string content_type = 3;    // MIME type forwarded to downstream target (e.g., "application/json")
+}
+
+// Exponential backoff with full jitter retry configuration.
+message RetryPolicy {
+  uint32 max_attempts = 1;       // Maximum total execution attempts before routing to jobs.dlq.<tier>
+  uint64 initial_backoff_ms = 2; // Base delay before the first retry (ms)
+  uint64 max_backoff_ms = 3;     // Upper cap on computed exponential backoff delay (ms)
+  double backoff_multiplier = 4; // Exponential growth factor per retry attempt (e.g., 2.0)
+}
+
+// Canonical self-describing job envelope transported across Ingress, Timing Wheels, Kafka, and Workers.
+message TaskExecutionEnvelope {
+  string job_id = 1;                        // Server-minted UUIDv7 (or deterministic UUIDv5 for recurring child jobs)
+  string tenant_id = 2;                     // Owning tenant identifier for fair-share WFQ, semaphores, and circuit breakers
+  string idempotency_key = 3;               // Client-generated business idempotency key checked in scheduler-idemp-redis
+  PriorityTier priority_tier = 4;           // Effective (post-clamping) priority tier determining Kafka topic & worker pool
+  int64 scheduled_epoch_ms = 5;             // Target fire time in Unix epoch milliseconds (UTC)
+  int64 deadline_epoch_ms = 6;              // Optional hard deadline (0 = none); workers drop expired envelopes
+  uint32 retry_count = 7;                   // Zero-based retry attempt counter incremented on each transient failure
+  ExecutionTarget execution_target = 8;     // Downstream protocol & endpoint invoked by the worker
+  PayloadDescriptor payload_descriptor = 9; // Inline payload or Claim-Check URI resolved on demand by worker
+  RetryPolicy retry_policy = 10;            // Retry & backoff rules governing .deferred routing and DLQ cutoff
+  string traceparent = 11;                  // W3C OpenTelemetry traceparent header for end-to-end distributed tracing
+  string tracestate = 12;                   // W3C OpenTelemetry tracestate header
+  string parent_job_id = 13;                // Parent recurring schedule_id or original job_id on DLQ replays
+}

@@ -1,0 +1,16 @@
+# Purpose: 3-broker 3-AZ KRaft Kafka cluster dedicated strictly to Tier 0 Real-Time dispatch (P99 < 20ms) and Band 2 ephemeral staging.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-realtime-headless
+  namespace: scheduler
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: kafka-realtime
+  ports:
+    - name: client
+      port: 9092
+    - name: controller
+      port: 9093

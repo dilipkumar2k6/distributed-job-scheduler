@@ -1,0 +1,80 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: scheduler-coordinator
+  namespace: scheduler
+spec:
+  selector:
+    app: scheduler-coordinator
+  ports:
+    - name: control
+      port: 50052
+      targetPort: 50052
+    - name: xds
+      port: 18000
+      targetPort: 18000
+    - name: metrics
+      port: 9094
+      targetPort: 9094
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: scheduler-coordinator
+  namespace: scheduler
+spec:
+  serviceName: scheduler-coordinator
+  replicas: 3
+  selector:
+    matchLabels:
+      app: scheduler-coordinator
+  template:
+    metadata:
+      labels:
+        app: scheduler-coordinator
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9094"
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: scheduler-coordinator
+      containers:
+        - name: scheduler-coordinator
+          image: scheduler-coordinator:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: COORDINATOR_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: COORDINATOR_GROUP
+              value: "group-a"
+            - name: ETCD_ENDPOINT
+              value: "http://etcd-0.etcd-headless:2379"
+            - name: SCYLLA_CONTACT_POINTS
+              value: "scylla-0.scylla-headless:9042"
+          ports:
+            - containerPort: 50052
+              name: control
+            - containerPort: 18000
+              name: xds
+            - containerPort: 9094
+              name: metrics
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 50052
+            initialDelaySeconds: 5
+            periodSeconds: 10

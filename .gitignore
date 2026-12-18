@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# macOS & IDE metadata
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local logs & scratch
+*.log
+.agents/

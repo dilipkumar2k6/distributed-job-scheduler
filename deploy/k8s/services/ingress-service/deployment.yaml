@@ -1,0 +1,74 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingress-service
+  namespace: scheduler
+spec:
+  selector:
+    app: ingress-service
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+    - name: metrics
+      port: 9095
+      targetPort: 9095
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingress-service
+  namespace: scheduler
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: ingress-service
+  template:
+    metadata:
+      labels:
+        app: ingress-service
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9095"
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: ingress-service
+      containers:
+        - name: ingress-service
+          image: ingress-service:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: SCYLLA_CONTACT_POINTS
+              value: "scylla-0.scylla-headless:9042"
+            - name: REDIS_URL
+              value: "redis://scheduler-idemp-redis-0.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-1.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-2.scheduler-idemp-redis-headless:6379"
+            - name: EDGE_REDIS_URL
+              value: "redis://scheduler-edge-redis-0.scheduler-edge-redis-headless:6379,redis://scheduler-edge-redis-1.scheduler-edge-redis-headless:6379,redis://scheduler-edge-redis-2.scheduler-edge-redis-headless:6379"
+            - name: KAFKA_BROKERS
+              value: "kafka-bulk-headless:9092"
+            - name: KAFKA_REALTIME_BROKERS
+              value: "kafka-realtime-headless:9092"
+          ports:
+            - containerPort: 8080
+              name: http
+            - containerPort: 9095
+              name: metrics
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10

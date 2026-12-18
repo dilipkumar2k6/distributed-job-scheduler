@@ -1,0 +1,11 @@
+[package]
+name = "redis-kit"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+redis.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+anyhow.workspace = true

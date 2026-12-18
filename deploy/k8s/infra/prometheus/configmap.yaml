@@ -1,0 +1,28 @@
+# Purpose: 3-AZ Active-Active HA Prometheus StatefulSet (1 replica per AZ, external_labels.prometheus_replica for downstream deduplication) scraping /metrics (latency SLOs, inflight gauges, pauses, deflections, fencing rejections) from all worker pods.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: scheduler
+data:
+  prometheus.yml.tmpl: |
+    global:
+      scrape_interval: 5s
+      external_labels:
+        cluster: scheduler-regional
+        prometheus_replica: __POD_NAME__
+    scrape_configs:
+      - job_name: 'scheduler-workers'
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: ['scheduler', 'scheduler-us-east1', 'scheduler-us-central1', 'scheduler-us-west1', 'scheduler-eu-west1', 'scheduler-eu-east1']
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: true
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: replace
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__

@@ -1,0 +1,17 @@
+# Purpose: 6-node 3-AZ scheduler-edge-redis Cluster (3 primaries + 3 cross-AZ replicas, Section 12.1.7) for Ingress Read-After-Write (RAW) barrier and edge idempotency dedup.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: scheduler-edge-redis-config
+  namespace: scheduler
+data:
+  redis.conf: |
+    port 6379
+    cluster-enabled yes
+    cluster-config-file /data/nodes.conf
+    cluster-node-timeout 2000
+    cluster-preferred-endpoint-type hostname
+    appendonly yes
+    appendfsync everysec
+    protected-mode no
+    dir /data

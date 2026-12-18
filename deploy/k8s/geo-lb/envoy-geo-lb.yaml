@@ -1,0 +1,207 @@
+# Purpose: Dedicated namespace for the Global Sovereign Envoy Geo-Load Balancer.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: geo-edge
+---
+# Purpose: Sovereign Envoy Geo-Load Balancer enforcing hard US (us-east1 <-> us-central1 <-> us-west1)
+# and EU (europe-west1 <-> europe-east1) jurisdictional failover pools — NEVER crosses US <-> EU borders.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: envoy-geo-lb-config
+  namespace: geo-edge
+data:
+  envoy.yaml: |
+    admin:
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 9901 }
+    static_resources:
+      listeners:
+        - name: geo_http_ingress
+          address:
+            socket_address: { address: 0.0.0.0, port_value: 8088 }
+          filter_chains:
+            - filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: geo_lb
+                    route_config:
+                      name: sovereign_geo_routes
+                      virtual_hosts:
+                        - name: global_scheduler
+                          domains: ["*"]
+                          routes:
+                            # EU Sovereign Ingress -> europe-west1 (p0) <-> europe-east1 (p1) ONLY
+                            - match:
+                                prefix: "/v1/jobs"
+                                headers:
+                                  - name: "x-client-jurisdiction"
+                                    exact_match: "eu"
+                              route:
+                                cluster: ingress_eu_sovereign
+                                retry_policy: { retry_on: "5xx,connect-failure,reset", num_retries: 2 }
+                              response_headers_to_add:
+                                - header: { key: "x-sovereign-jurisdiction", value: "EU" }
+                            # US Sovereign Ingress -> us-east1 (p0) <-> us-central1 (p1) <-> us-west1 (p2) ONLY
+                            - match:
+                                prefix: "/v1/jobs"
+                              route:
+                                cluster: ingress_us_sovereign
+                                retry_policy: { retry_on: "5xx,connect-failure,reset", num_retries: 2 }
+                              response_headers_to_add:
+                                - header: { key: "x-sovereign-jurisdiction", value: "US" }
+                            # EU Sovereign Control Plane -> europe-west1 (p0) <-> europe-east1 (p1) ONLY
+                            - match:
+                                prefix: "/"
+                                headers:
+                                  - name: "x-client-jurisdiction"
+                                    exact_match: "eu"
+                              route:
+                                cluster: control_plane_eu_sovereign
+                                retry_policy: { retry_on: "5xx,connect-failure,reset", num_retries: 2 }
+                              response_headers_to_add:
+                                - header: { key: "x-sovereign-jurisdiction", value: "EU" }
+                            # US Sovereign Control Plane -> us-east1 (p0) <-> us-central1 (p1) <-> us-west1 (p2) ONLY
+                            - match:
+                                prefix: "/"
+                              route:
+                                cluster: control_plane_us_sovereign
+                                retry_policy: { retry_on: "5xx,connect-failure,reset", num_retries: 2 }
+                              response_headers_to_add:
+                                - header: { key: "x-sovereign-jurisdiction", value: "US" }
+                    http_filters:
+                      - name: envoy.filters.http.router
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+      clusters:
+        # --- US SOVEREIGN POOLS (3 US Regions ONLY: us-east1 -> us-central1 -> us-west1) ---
+        - name: control_plane_us_sovereign
+          type: STRICT_DNS
+          connect_timeout: 1s
+          lb_policy: ROUND_ROBIN
+          health_checks:
+            - { timeout: 1s, interval: 2s, unhealthy_threshold: 2, healthy_threshold: 1, http_health_check: { path: "/healthz" } }
+          load_assignment:
+            cluster_name: control_plane_us_sovereign
+            endpoints:
+              - priority: 0
+                lb_endpoints:
+                  - endpoint: { address: { socket_address: { address: control-plane.scheduler-us-east1.svc.cluster.local, port_value: 8090 } } }
+              - priority: 1
+                lb_endpoints:
+                  - endpoint: { address: { socket_address: { address: control-plane.scheduler-us-central1.svc.cluster.local, port_value: 8090 } } }
+              - priority: 2
+                lb_endpoints:
+                  - endpoint: { address: { socket_address: { address: control-plane.scheduler-us-west1.svc.cluster.local, port_value: 8090 } } }
+        - name: ingress_us_sovereign
+          type: STRICT_DNS
+          connect_timeout: 1s
+          lb_policy: ROUND_ROBIN
+          health_checks:
+            - { timeout: 1s, interval: 2s, unhealthy_threshold: 2, healthy_threshold: 1, http_health_check: { path: "/healthz" } }
+          load_assignment:
+            cluster_name: ingress_us_sovereign
+            endpoints:
+              - priority: 0
+                lb_endpoints:
+                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-us-east1.svc.cluster.local, port_value: 8080 } } }
+              - priority: 1
+                lb_endpoints:
+                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-us-central1.svc.cluster.local, port_value: 8080 } } }
+              - priority: 2
+                lb_endpoints:
+                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-us-west1.svc.cluster.local, port_value: 8080 } } }
+        # --- EU SOVEREIGN POOLS (2 EU Regions ONLY: europe-west1 -> europe-east1; ZERO US endpoints) ---
+        - name: control_plane_eu_sovereign
+          type: STRICT_DNS
+          connect_timeout: 1s
+          lb_policy: ROUND_ROBIN
+          health_checks:
+            - { timeout: 1s, interval: 2s, unhealthy_threshold: 2, healthy_threshold: 1, http_health_check: { path: "/healthz" } }
+          load_assignment:
+            cluster_name: control_plane_eu_sovereign
+            endpoints:
+              - priority: 0
+                lb_endpoints:
+                  - endpoint: { address: { socket_address: { address: control-plane.scheduler-eu-west1.svc.cluster.local, port_value: 8090 } } }
+              - priority: 1
+                lb_endpoints:
+                  - endpoint: { address: { socket_address: { address: control-plane.scheduler-eu-east1.svc.cluster.local, port_value: 8090 } } }
+        - name: ingress_eu_sovereign
+          type: STRICT_DNS
+          connect_timeout: 1s
+          lb_policy: ROUND_ROBIN
+          health_checks:
+            - { timeout: 1s, interval: 2s, unhealthy_threshold: 2, healthy_threshold: 1, http_health_check: { path: "/healthz" } }
+          load_assignment:
+            cluster_name: ingress_eu_sovereign
+            endpoints:
+              - priority: 0
+                lb_endpoints:
+                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-eu-west1.svc.cluster.local, port_value: 8080 } } }
+              - priority: 1
+                lb_endpoints:
+                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-eu-east1.svc.cluster.local, port_value: 8080 } } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: envoy-geo-lb
+  namespace: geo-edge
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: envoy-geo-lb
+  template:
+    metadata:
+      labels:
+        app: envoy-geo-lb
+    spec:
+      containers:
+        - name: envoy
+          image: envoyproxy/envoy:v1.31-latest
+          args: ["-c", "/etc/envoy/envoy.yaml"]
+          ports:
+            - containerPort: 8088
+              name: http
+            - containerPort: 9901
+              name: admin
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/envoy
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 9901
+            initialDelaySeconds: 3
+            periodSeconds: 5
+      volumes:
+        - name: config
+          configMap:
+            name: envoy-geo-lb-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: envoy-geo-lb
+  namespace: geo-edge
+spec:
+  selector:
+    app: envoy-geo-lb
+  ports:
+    - name: http
+      port: 8088
+      targetPort: 8088
+    - name: admin
+      port: 9901
+      targetPort: 9901

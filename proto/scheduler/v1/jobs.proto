@@ -1,0 +1,100 @@
+syntax = "proto3";
+
+// Major API version namespace (Google AIP-185 / Buf convention).
+// Additive changes evolve safely within `v1`; `v2` is only introduced if a breaking
+// wire/semantic redesign must coexist side-by-side during a multi-tenant migration.
+package scheduler.v1;
+
+import "scheduler/v1/envelope.proto";
+import "scheduler/v1/lifecycle.proto";
+
+// External tenant-facing gRPC API hosted by the Ingress Service and Control Plane.
+// Handles vectorized job submission (4-band routing), status queries, 4-phase cancellation,
+// and rate-limited Dead-Letter Queue (DLQ) replays.
+service JobSchedulerService {
+  // Vectorized batch job submission supporting 4-band temporal routing (Band 1..4),
+  // per-tenant priority clamping, edge idempotency dedup, and > 2KB Claim-Check offload.
+  rpc BatchSubmitJobs(BatchSubmitJobsRequest) returns (BatchSubmitJobsResponse);
+
+  // Queries the latest lifecycle state of a job from the decoupled read-path index
+  // without touching Scheduler Node RAM or ScyllaDB's hot write path.
+  rpc GetJobStatus(GetJobStatusRequest) returns (GetJobStatusResponse);
+
+  // Triggers the 4-Phase Distributed Job Cancellation Protocol (Redis tombstone,
+  // durable ScyllaDB cancel, Scheduler Node RAM wheel eviction, and lifecycle event).
+  rpc CancelJob(CancelJobRequest) returns (CancelJobResponse);
+
+  // Replays dead-lettered jobs matching an error_fingerprint back into active dispatch
+  // with rate limiting to protect downstream tenant services from thundering herds.
+  rpc ReplayDLQJobs(ReplayDLQJobsRequest) returns (ReplayDLQJobsResponse);
+}
+
+// Single job specification submitted inside a vectorized BatchSubmitJobsRequest.
+message SubmitJobItem {
+  string idempotency_key = 1;                // Client-generated business key for exactly-once submission dedup
+  string job_type = 2;                       // Logical tenant job category (used for metrics, quotas, and filtering)
+  int64 scheduled_epoch_ms = 3;              // Target execution timestamp in Unix epoch milliseconds (UTC)
+  int64 deadline_epoch_ms = 4;               // Optional hard expiration timestamp (0 = no deadline); past-deadline jobs are dropped
+  PriorityTier priority_tier = 5;            // Requested isolation lane (may be clamped by tenant quota policy at ingress)
+  ExecutionTarget execution_target = 6;      // Self-describing downstream endpoint & protocol invoked by the universal worker
+  PayloadDescriptor payload_descriptor = 7;  // Inline payload (<= 2KB) or regional S3/GCS Claim-Check URI (> 2KB)
+  RetryPolicy retry_policy = 8;              // Exponential backoff + jitter retry bounds on transient failures
+}
+
+// Vectorized batch submission request for a single tenant (reduces RPC & network overhead at 1.5M QPS).
+message BatchSubmitJobsRequest {
+  string tenant_id = 1;            // Authenticated tenant identifier (enforces quota, tier clamping, and shard isolation)
+  repeated SubmitJobItem jobs = 2; // Batch of jobs to schedule atomically/independently within this request
+}
+
+// Per-job outcome returned inside BatchSubmitJobsResponse.
+message SubmitJobResult {
+  string job_id = 1;          // Server-minted UUIDv7 (or deterministic UUIDv5 for recurring child jobs)
+  string idempotency_key = 2; // Echoes client idempotency_key for correlating batch responses
+  bool deduplicated = 3;      // True if an identical (tenant_id, idempotency_key) was already accepted
+  string error = 4;           // Empty on success; validation or quota rejection reason on failure
+}
+
+// Response summarizing a vectorized BatchSubmitJobs call.
+message BatchSubmitJobsResponse {
+  uint32 total_submitted = 1;          // Count of newly accepted (non-failed) jobs in this batch
+  repeated SubmitJobResult results = 2; // Ordered 1:1 per-item results matching BatchSubmitJobsRequest.jobs
+}
+
+// Lookup request for querying a job's latest observed lifecycle state.
+message GetJobStatusRequest {
+  string tenant_id = 1; // Owning tenant identifier (enforces multi-tenant RBAC isolation)
+  string job_id = 2;    // Server-minted job_id to inspect
+}
+
+// Latest lifecycle state of a job from the Control Plane read-path index.
+message GetJobStatusResponse {
+  string job_id = 1;             // Requested job identifier
+  JobLifecycleState state = 2;   // Most recent lifecycle state (SUBMITTED..COMPLETED/CANCELLED/DEAD_LETTERED)
+  int64 updated_epoch_ms = 3;    // Unix epoch ms when this state transition was recorded
+}
+
+// Request to initiate the 4-Phase Distributed Job Cancellation Protocol.
+message CancelJobRequest {
+  string tenant_id = 1; // Owning tenant identifier
+  string job_id = 2;    // Target job identifier to cancel across Redis, ScyllaDB, and RAM wheels
+}
+
+// Confirmation of a cancellation request.
+message CancelJobResponse {
+  string job_id = 1;  // Cancelled job identifier
+  bool cancelled = 2; // True once Phase 1 Redis tombstone & durable cancellation are committed
+}
+
+// Operator/tenant request to replay dead-lettered jobs grouped by error_fingerprint.
+message ReplayDLQJobsRequest {
+  string tenant_id = 1;          // Owning tenant whose DLQ entries should be replayed
+  PriorityTier priority_tier = 2; // Target priority tier DLQ topic (jobs.dlq.<tier>)
+  string error_fingerprint = 3;  // Deterministic SHA-256 error group hash to replay selectively
+  uint32 max_rate_per_sec = 4;   // Throttling cap (jobs/sec) to prevent overwhelming a recovering downstream service
+}
+
+// Summary of a DLQ replay operation.
+message ReplayDLQJobsResponse {
+  uint32 replayed_count = 1; // Number of DLQ jobs re-enqueued onto jobs.dispatch.<tier>
+}

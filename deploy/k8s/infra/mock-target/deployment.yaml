@@ -1,0 +1,20 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-target
+  namespace: scheduler
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mock-target
+  template:
+    metadata:
+      labels:
+        app: mock-target
+    spec:
+      containers:
+        - name: mock-target
+          image: mendhak/http-https-echo:34
+          ports:
+            - containerPort: 8080

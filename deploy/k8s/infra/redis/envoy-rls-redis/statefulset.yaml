@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: envoy-rls-redis
+  namespace: scheduler
+spec:
+  serviceName: envoy-rls-redis-headless
+  replicas: 6
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: envoy-rls-redis
+  template:
+    metadata:
+      labels:
+        app: envoy-rls-redis
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: envoy-rls-redis
+      containers:
+        - name: redis
+          image: redis:7.4-alpine
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command:
+            - /bin/sh
+            - -c
+            - |
+              exec redis-server /etc/redis/redis.conf \
+                --cluster-announce-hostname "${POD_NAME}.envoy-rls-redis-headless"
+          ports:
+            - name: client
+              containerPort: 6379
+            - name: cluster-bus
+              containerPort: 16379
+          volumeMounts:
+            - name: config
+              mountPath: /etc/redis
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 2
+            periodSeconds: 5
+      volumes:
+        - name: config
+          configMap:
+            name: envoy-rls-redis-config
+        - name: data
+          emptyDir: {}
