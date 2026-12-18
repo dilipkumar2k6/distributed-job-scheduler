@@ -6,6 +6,24 @@ A multi-AZ, multi-region **Distributed Job Scheduler** written in Rust and deplo
 
 ---
 
+## Architecture at a Glance
+
+![Planet-Scale Distributed Job Scheduler — Architecture at a Glance](docs/assets/architecture_at_a_glance.png)
+
+### Microservices (`services/`)
+
+| Service | Local Port | Metrics | What It Does |
+| :--- | :---: | :---: | :--- |
+| **`control-plane`** | `:8090` | `:9097` | Web Dashboard UI, job explorer, DLQ triage/replay, and multi-window SLO burn-rate engine. |
+| **`ingress-service`** | `:8080` | `:9095` | 4-band job submission, priority clamping, `> 2KB` S3 Claim-Check, `HTTP 451` sovereignty fence, and 4-phase cancellation. |
+| **`scheduler-coordinator`** | `:50052` / `:18000` | `:9094` | 3-AZ `etcd` Raft leader election, Paxos LWT `shard_leases`, `1.5s` failover, and Envoy Delta-xDS server (`:18000`). |
+| **`scheduler-node`** | `:50051` | `:9093` | 64-byte cache-aligned Hierarchical Timing Wheel (`10ms`/`1s`/`1m`), Band 4 loader, `< 2s` crash recovery, WFQ shaper, and `1.5s` watchdog. |
+| **`dispatch-worker`** | — | `:9091` | Rack-aware Kafka consumer, anti-OOM pause/resume, per-tenant semaphore & circuit breaker, Redis Lua fencing, and HTTP/gRPC execution. |
+| **`deferred-forwarder`** | — | `:9092` | Enforces `.deferred` backoff delays and breaks infinite retry loops (`max_defer_hops`) into DLQ. |
+| **`recurring-engine`** | `:8082` | `:9096` | 5-field cron & interval engine, `UUIDv5` idempotent projection, `Skip`/`Replace`/`Queue` overlap policies, and self-healing reconciliation. |
+
+---
+
 ## Quick Start (30 Seconds)
 
 **Prerequisites:** [Docker](https://orbstack.dev/) (or Docker Desktop). *No local Rust toolchain required.*
@@ -46,24 +64,6 @@ Once `docker compose up -d` is running, test every workflow directly from the da
    - Inspect live multi-window SRE error-budget burn rates and the Envoy Delta-xDS shard routing snapshot.
 
 To stop the local stack: `docker compose down`.
-
----
-
-## Architecture at a Glance
-
-![Planet-Scale Distributed Job Scheduler — Architecture at a Glance](docs/assets/architecture_at_a_glance.png)
-
-### Microservices (`services/`)
-
-| Service | Local Port | Metrics | What It Does |
-| :--- | :---: | :---: | :--- |
-| **`control-plane`** | `:8090` | `:9097` | Web Dashboard UI, job explorer, DLQ triage/replay, and multi-window SLO burn-rate engine. |
-| **`ingress-service`** | `:8080` | `:9095` | 4-band job submission, priority clamping, `> 2KB` S3 Claim-Check, `HTTP 451` sovereignty fence, and 4-phase cancellation. |
-| **`scheduler-coordinator`** | `:50052` / `:18000` | `:9094` | 3-AZ `etcd` Raft leader election, Paxos LWT `shard_leases`, `1.5s` failover, and Envoy Delta-xDS server (`:18000`). |
-| **`scheduler-node`** | `:50051` | `:9093` | 64-byte cache-aligned Hierarchical Timing Wheel (`10ms`/`1s`/`1m`), Band 4 loader, `< 2s` crash recovery, WFQ shaper, and `1.5s` watchdog. |
-| **`dispatch-worker`** | — | `:9091` | Rack-aware Kafka consumer, anti-OOM pause/resume, per-tenant semaphore & circuit breaker, Redis Lua fencing, and HTTP/gRPC execution. |
-| **`deferred-forwarder`** | — | `:9092` | Enforces `.deferred` backoff delays and breaks infinite retry loops (`max_defer_hops`) into DLQ. |
-| **`recurring-engine`** | `:8082` | `:9096` | 5-field cron & interval engine, `UUIDv5` idempotent projection, `Skip`/`Replace`/`Queue` overlap policies, and self-healing reconciliation. |
 
 ---
 
