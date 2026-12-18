@@ -16,7 +16,7 @@ patches:
   - target:
       kind: Deployment
     patch: |-
-      - op: add
+      - op: replace
         path: /spec/template/spec/nodeSelector
         value:
           topology.kubernetes.io/jurisdiction: eu
@@ -24,7 +24,7 @@ patches:
   - target:
       kind: StatefulSet
     patch: |-
-      - op: add
+      - op: replace
         path: /spec/template/spec/nodeSelector
         value:
           topology.kubernetes.io/jurisdiction: eu
@@ -32,7 +32,7 @@ patches:
   - target:
       kind: Job
     patch: |-
-      - op: add
+      - op: replace
         path: /spec/template/spec/nodeSelector
         value:
           topology.kubernetes.io/jurisdiction: eu
@@ -41,17 +41,13 @@ patches:
       kind: Deployment
       name: ingress-service
     patch: |-
-      - op: add
-        path: /spec/template/spec/containers/0/env/-
-        value:
-          name: LOCAL_REGION
-          value: "europe-west1"
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/value
+        value: "europe-west1"
   - target:
       kind: Deployment
       name: control-plane
     patch: |-
-      - op: add
-        path: /spec/template/spec/containers/0/env
-        value:
-          - name: LOCAL_REGION
-            value: "europe-west1"
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/value
+        value: "europe-west1"

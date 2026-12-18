@@ -32,6 +32,10 @@ spec:
         prometheus.io/scrape: "true"
         prometheus.io/port: "9097"
     spec:
+      # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
+      nodeSelector:
+        topology.kubernetes.io/jurisdiction: "__JURISDICTION__"
+        topology.kubernetes.io/region: "__REGION__"
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
@@ -43,6 +47,9 @@ spec:
         - name: control-plane
           image: control-plane:local
           imagePullPolicy: IfNotPresent
+          env:
+            - name: LOCAL_REGION
+              value: "__REGION__" # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
           ports:
             - containerPort: 8090
               name: http

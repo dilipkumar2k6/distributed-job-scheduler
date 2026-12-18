@@ -10,3 +10,28 @@ resources:
   - ../../services/recurring-engine
   - ../../services/control-plane
   - ../../observability
+patches:
+  - target:
+      kind: Deployment
+    patch: |-
+      - op: remove
+        path: /spec/template/spec/nodeSelector
+  - target:
+      kind: StatefulSet
+    patch: |-
+      - op: remove
+        path: /spec/template/spec/nodeSelector
+  - target:
+      kind: Deployment
+      name: ingress-service
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/value
+        value: "us-central1"
+  - target:
+      kind: Deployment
+      name: control-plane
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/value
+        value: "us-central1"
