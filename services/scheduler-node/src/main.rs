@@ -2,14 +2,13 @@
 //!
 //! Boots a data-plane Scheduler Node running the 10ms timing-wheel tick loop,
 //! 500ms monotonic watchdog + ScyllaDB Paxos LWT watermark checkpointing,
-//! HTTP/JSON staging & eviction API (`:50051`), and Prometheus `/metrics` (`:9093`).
+//! Coordinator registration/heartbeat loop, HTTP/JSON staging & eviction API
+//! (`:50051`), and Prometheus `/metrics` (`:9093`).
 
 use anyhow::Result;
 use axum::{
-    extract::{Path, State},
-    http::StatusCode,
     routing::{get, post},
-    Json, Router,
+    Router,
 };
 use chrono::Utc;
 use clap::Parser;
@@ -19,8 +18,9 @@ use kafka_kit::producer::{
 };
 use redis_kit::in_memory_test_lease_store::InMemoryTestLeaseStore;
 use redis_kit::{LeaseStore, RedisLeaseStore};
-use scheduler_node::feeders::{StageError, StageTaskBatchRequest};
+use scheduler_node::coordinator_heartbeat_client::{self, CoordinatorHeartbeatConfig};
 use scheduler_node::node::SchedulerNode;
+use scheduler_node::{evict_from_wheel_rpc, stage_task_batch_rpc};
 use scylla_kit::in_memory_test_shard_store::InMemoryTestShardStore;
 use scylla_kit::{ScyllaShardStore, ShardStore};
 use std::net::SocketAddr;
@@ -45,6 +45,18 @@ struct Args {
     kafka_brokers: String,
     #[arg(long, env = "KAFKA_REALTIME_BROKERS", default_value = "")]
     kafka_realtime_brokers: String,
+    /// Coordinator Service URL (`http://scheduler-coordinator:50052`) for registration & 500ms heartbeats.
+    #[arg(long, env = "COORDINATOR_URL", default_value = "")]
+    coordinator_url: String,
+    /// Headless Service DNS suffix used when redirected to a specific leader pod (`<leader_id>.<domain>:50052`).
+    #[arg(
+        long,
+        env = "COORDINATOR_HEADLESS_DOMAIN",
+        default_value = "scheduler-coordinator-headless"
+    )]
+    coordinator_headless_domain: String,
+    #[arg(long, env = "CAPACITY_SHARDS", default_value_t = 64)]
+    capacity_shards: usize,
     #[arg(long, env = "STAGE_ADDR", default_value = "0.0.0.0:50051")]
     stage_addr: SocketAddr,
     #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9093")]
@@ -101,9 +113,7 @@ async fn main() -> Result<()> {
         1_000,
     ));
 
-    // Background 10ms wheel tick + 500ms watchdog & watermark checkpoint loop.
-    // 10ms ticks service Tier 0 sub-second precision (Wheel 0); every 50th tick (500ms)
-    // enforces the 1.5s monotonic watchdog and flushes Paxos LWT progress watermarks.
+    // Background 10ms wheel tick + 500ms watchdog/lease-sync/watermark + 5s Band 4 frontier sweep.
     let bg = node.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(10));
@@ -135,6 +145,17 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Background Coordinator leader discovery, registration & 500ms heartbeat loop.
+    coordinator_heartbeat_client::spawn_loop(
+        node.clone(),
+        CoordinatorHeartbeatConfig {
+            coordinator_url: args.coordinator_url,
+            headless_domain: args.coordinator_headless_domain,
+            stage_port: args.stage_addr.port(),
+            capacity_shards: args.capacity_shards,
+        },
+    );
+
     // Prometheus /metrics server
     let metrics = Arc::new(WorkerMetrics::new()?);
     let metrics_addr = args.metrics_addr;
@@ -147,48 +168,8 @@ async fn main() -> Result<()> {
     // Staging & Control HTTP/JSON API on :50051
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route(
-            "/v1/stage",
-            post(
-                |State(n): State<Arc<SchedulerNode>>,
-                 headers: axum::http::HeaderMap,
-                 Json(mut req): Json<StageTaskBatchRequest>| async move {
-                    // When routed through Envoy Shard-Router (`ENVOY_XDS_ROUTER_URL`), Ingress
-                    // leaves `fencing_token == 0` and Envoy RDS injects `x-shard-fencing-token`.
-                    if req.fencing_token == 0 {
-                        if let Some(tok) = headers
-                            .get("x-shard-fencing-token")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                        {
-                            req.fencing_token = tok;
-                        }
-                    }
-                    match n.stage_task_batch(req, Utc::now().timestamp_millis()).await {
-                        Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
-                        // Map stale fencing tokens to 409 CONFLICT so Ingress refreshes its
-                        // xDS route cache, and other ownership/watchdog errors to 503.
-                        Err(err @ StageError::StaleFencingToken { .. }) => (
-                            StatusCode::CONFLICT,
-                            Json(serde_json::json!({ "error": err })),
-                        ),
-                        Err(err) => (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            Json(serde_json::json!({ "error": err })),
-                        ),
-                    }
-                },
-            ),
-        )
-        .route(
-            "/v1/evict/:job_id",
-            post(
-                |State(n): State<Arc<SchedulerNode>>, Path(job_id): Path<String>| async move {
-                    let evicted = n.wheel.evict_job(&job_id);
-                    Json(serde_json::json!({ "job_id": job_id, "evicted": evicted }))
-                },
-            ),
-        )
+        .route("/v1/stage", post(stage_task_batch_rpc::handle))
+        .route("/v1/evict/:job_id", post(evict_from_wheel_rpc::handle))
         .with_state(node);
 
     let listener = tokio::net::TcpListener::bind(args.stage_addr).await?;

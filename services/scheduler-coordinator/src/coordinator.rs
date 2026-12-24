@@ -110,6 +110,19 @@ impl SchedulerCoordinator {
         self.is_leader.load(Ordering::Acquire)
     }
 
+    /// Queries the authoritative `etcd` leader key (`/scheduler/leaders/{group_id}`) so standby
+    /// replicas can redirect `scheduler-node` register/heartbeat RPCs directly to the active leader.
+    pub async fn current_leader_id(&self) -> Option<String> {
+        if self.is_leader() {
+            return Some(self.config.coordinator_id.clone());
+        }
+        self.elector
+            .current_leader(&self.config.group_id)
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// Attempts to become the active leader for `config.group_id`.
     /// On winning leadership, immediately hydrates `XdsControlPlane` from authoritative ScyllaDB `shard_leases`.
     pub async fn try_become_leader(&self) -> Result<bool> {

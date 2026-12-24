@@ -5,19 +5,16 @@
 
 use anyhow::Result;
 use axum::{
-    extract::{Path, State},
-    http::StatusCode,
     routing::{get, post},
-    Json, Router,
+    Router,
 };
-use chrono::Utc;
 use clap::Parser;
 use ingress_service::in_memory_test_claim_check_store::InMemoryTestClaimCheckStore;
 use ingress_service::in_memory_test_scheduler_node_router::InMemoryTestSchedulerNodeRouter;
-use ingress_service::ingress_models::SubmitJobItem;
 use ingress_service::ingress_service::IngressService;
 use ingress_service::payload_offload_store::{ClaimCheckStore, S3ClaimCheckStore};
 use ingress_service::scheduler_node_router::{HttpSchedulerNodeRouter, SchedulerNodeRouter};
+use ingress_service::{batch_submit_jobs_rpc, cancel_job_rpc, internal_batch_submit_jobs_rpc};
 use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
 use kafka_kit::producer::{
     DispatchProducer, DualClusterDispatchProducer, KafkaDispatchProducer,
@@ -175,65 +172,14 @@ async fn main() -> Result<()> {
 
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        // Public external API: strips any client-supplied `job_id`/`parent_job_id` so regular jobs
-        // always receive a server-minted UUIDv7.
-        .route(
-            "/v1/jobs/batchSubmit",
-            post(
-                |State(s): State<Arc<IngressService>>, Json(items): Json<Vec<SubmitJobItem>>| async move {
-                    match s
-                        .submit_public_batch(items, Utc::now().timestamp_millis())
-                        .await
-                    {
-                        Ok(res) => (StatusCode::OK, Json(serde_json::json!({ "results": res }))),
-                        Err(e) => {
-                            // Map hard Data Sovereignty fence rejections to HTTP 451 (Unavailable For Legal Reasons)
-                            // so regional edge proxies and clients can distinguish residency violations from bad input.
-                            let status = if e.to_string().contains("SOVEREIGNTY_VIOLATION") {
-                                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
-                            } else {
-                                StatusCode::BAD_REQUEST
-                            };
-                            (status, Json(serde_json::json!({ "error": e.to_string() })))
-                        }
-                    }
-                },
-            ),
-        )
-        // Cluster-internal API (Envoy/mTLS restricted to `recurring-engine`): preserves
-        // deterministic UUIDv5 `job_id` and `parent_job_id` for recurring child projections.
+        .route("/v1/jobs/batchSubmit", post(batch_submit_jobs_rpc::handle))
         .route(
             "/internal/v1/jobs/batchSubmit",
-            post(
-                |State(s): State<Arc<IngressService>>, Json(items): Json<Vec<SubmitJobItem>>| async move {
-                    match s.submit_batch(items, Utc::now().timestamp_millis()).await {
-                        Ok(res) => (StatusCode::OK, Json(serde_json::json!({ "results": res }))),
-                        Err(e) => {
-                            let status = if e.to_string().contains("SOVEREIGNTY_VIOLATION") {
-                                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
-                            } else {
-                                StatusCode::BAD_REQUEST
-                            };
-                            (status, Json(serde_json::json!({ "error": e.to_string() })))
-                        }
-                    }
-                },
-            ),
+            post(internal_batch_submit_jobs_rpc::handle),
         )
         .route(
             "/v1/jobs/:tenant_id/:job_id/cancel",
-            post(
-                |State(s): State<Arc<IngressService>>,
-                 Path((tenant_id, job_id)): Path<(String, String)>| async move {
-                    match s.cancel_job(&tenant_id, &job_id).await {
-                        Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))),
-                        Err(e) => (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(serde_json::json!({ "error": e.to_string() })),
-                        ),
-                    }
-                },
-            ),
+            post(cancel_job_rpc::handle),
         )
         .with_state(svc);
 

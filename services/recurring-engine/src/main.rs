@@ -3,10 +3,8 @@
 
 use anyhow::Result;
 use axum::{
-    extract::{Path, State},
-    http::StatusCode,
     routing::{get, post},
-    Json, Router,
+    Router,
 };
 use chrono::Utc;
 use clap::Parser;
@@ -21,7 +19,11 @@ use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
 use kafka_kit::producer::{DispatchProducer, KafkaDispatchProducer};
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::Message;
-use recurring_engine::engine::{RecurringBaton, RecurringEngine, RecurringSchedule};
+use recurring_engine::engine::{RecurringBaton, RecurringEngine};
+use recurring_engine::{
+    create_schedule_rpc, handle_baton_rpc, list_schedules_rpc, pause_schedule_rpc,
+    resume_schedule_rpc,
+};
 use redis_kit::in_memory_test_edge_store::InMemoryTestEdgeStore;
 use redis_kit::in_memory_test_lease_store::InMemoryTestLeaseStore;
 use redis_kit::{EdgeStore, LeaseStore, RedisEdgeStore, RedisLeaseStore};
@@ -231,61 +233,11 @@ async fn main() -> Result<()> {
         .route("/healthz", get(|| async { "ok" }))
         .route(
             "/v1/schedules",
-            get(|State(e): State<Arc<RecurringEngine>>| async move { Json(e.list_schedules()) })
-                .post(
-                    |State(e): State<Arc<RecurringEngine>>,
-                     Json(s): Json<RecurringSchedule>| async move {
-                        match e.create_schedule(s, Utc::now().timestamp_millis()).await {
-                            Ok((sched, res)) => (
-                                StatusCode::OK,
-                                Json(serde_json::json!({ "schedule": sched, "projected": res })),
-                            ),
-                            Err(err) => (
-                                StatusCode::BAD_REQUEST,
-                                Json(serde_json::json!({ "error": err.to_string() })),
-                            ),
-                        }
-                    },
-                ),
+            get(list_schedules_rpc::handle).post(create_schedule_rpc::handle),
         )
-        .route(
-            "/v1/schedules/:id/pause",
-            post(|State(e): State<Arc<RecurringEngine>>, Path(id): Path<String>| async move {
-                match e.pause_schedule(&id) {
-                    Ok(s) => (StatusCode::OK, Json(serde_json::json!(s))),
-                    Err(err) => (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "error": err.to_string() })),
-                    ),
-                }
-            }),
-        )
-        .route(
-            "/v1/schedules/:id/resume",
-            post(|State(e): State<Arc<RecurringEngine>>, Path(id): Path<String>| async move {
-                match e.resume_schedule(&id) {
-                    Ok(s) => (StatusCode::OK, Json(serde_json::json!(s))),
-                    Err(err) => (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "error": err.to_string() })),
-                    ),
-                }
-            }),
-        )
-        .route(
-            "/v1/baton",
-            post(
-                |State(e): State<Arc<RecurringEngine>>, Json(b): Json<RecurringBaton>| async move {
-                    match e.handle_baton(b, Utc::now().timestamp_millis()).await {
-                        Ok(res) => (StatusCode::OK, Json(serde_json::json!({ "projected": res }))),
-                        Err(err) => (
-                            StatusCode::BAD_REQUEST,
-                            Json(serde_json::json!({ "error": err.to_string() })),
-                        ),
-                    }
-                },
-            ),
-        )
+        .route("/v1/schedules/:id/pause", post(pause_schedule_rpc::handle))
+        .route("/v1/schedules/:id/resume", post(resume_schedule_rpc::handle))
+        .route("/v1/baton", post(handle_baton_rpc::handle))
         .with_state(engine);
 
     let listener = tokio::net::TcpListener::bind(args.listen_addr).await?;

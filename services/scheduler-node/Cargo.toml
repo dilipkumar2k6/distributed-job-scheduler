@@ -12,6 +12,7 @@ telemetry-kit = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 axum = { workspace = true }
+reqwest = { workspace = true }
 dashmap = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }

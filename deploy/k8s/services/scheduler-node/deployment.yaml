@@ -60,6 +60,10 @@ spec:
               value: "kafka-bulk-headless:9092"
             - name: KAFKA_REALTIME_BROKERS
               value: "kafka-realtime-headless:9092"
+            - name: COORDINATOR_URL
+              value: "http://scheduler-coordinator:50052"
+            - name: COORDINATOR_HEADLESS_DOMAIN
+              value: "scheduler-coordinator-headless"
           ports:
             - containerPort: 50051
               name: stage

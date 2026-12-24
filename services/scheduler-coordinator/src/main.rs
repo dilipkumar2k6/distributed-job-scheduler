@@ -1,27 +1,26 @@
 //! Binary entrypoint for `scheduler-coordinator`.
 //!
 //! Boots a stateless Coordinator replica participating in a 3-AZ `etcd` Raft group,
-//! exposes the Scheduler Node control API (`:50052`), the Envoy Delta-xDS HTTP/JSON
+//! exposes the Scheduler Node control API (`:50052`), the Envoy v3 REST-xDS HTTP/JSON
 //! control plane (`:18000`), and Prometheus `/metrics` (`:9094`).
 
 use anyhow::Result;
 use axum::{
-    extract::{Path, State},
-    http::StatusCode,
     routing::{get, post},
-    Json, Router,
+    Router,
 };
 use chrono::Utc;
 use clap::Parser;
-use scheduler_coordinator::coordinator::{
-    CoordinatorConfig, HeartbeatRequest, RegisterNodeRequest, SchedulerCoordinator,
-};
+use scheduler_coordinator::coordinator::{CoordinatorConfig, SchedulerCoordinator};
 use scheduler_coordinator::election::{EtcdLeaderElector, LeaderElector};
 use scheduler_coordinator::in_memory_test_leader_elector::InMemoryTestLeaderElector;
 use scheduler_coordinator::xds_server::XdsControlPlane;
+use scheduler_coordinator::{
+    drain_node_rpc, get_leader_rpc, heartbeat_node_rpc, register_node_rpc, xds_ack_rpc,
+    xds_clusters_rpc, xds_routes_rpc, xds_snapshot_rpc,
+};
 use scylla_kit::in_memory_test_shard_store::InMemoryTestShardStore;
 use scylla_kit::{ScyllaShardStore, ShardStore};
-use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,15 +51,6 @@ struct Args {
     xds_addr: SocketAddr,
     #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9094")]
     metrics_addr: SocketAddr,
-}
-
-/// Request body sent by Envoy proxies to ACK or NACK a pushed Delta-xDS version.
-#[derive(Deserialize)]
-struct XdsAckBody {
-    envoy_id: String,
-    version: u64,
-    #[serde(default)]
-    nack_reason: Option<String>,
 }
 
 #[tokio::main]
@@ -110,8 +100,6 @@ async fn main() -> Result<()> {
     let _ = coord.try_become_leader().await?;
 
     // Background 500ms dead-node failover + 10s orphan reconciliation loop.
-    // 500ms cadence matches the node heartbeat interval so >1.5s stalls trigger rapid failover;
-    // every 20th tick (10s) audits the full managed shard range to catch any unassigned shards.
     let bg = coord.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -140,50 +128,13 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Spawn Envoy xDS server on :18000 exposing two paired API groups backed by the same
-    // in-memory `XdsControlPlane` state:
-    //   1. Native Envoy v3 REST-xDS (polled by `envoy-shard-router` every 1s):
-    //      - `POST /v3/discovery:clusters` (CDS): registers each owning `scheduler-node` pod (:50051).
-    //      - `POST /v3/discovery:routes`   (RDS): maps `x-virtual-shard-id` -> CDS cluster + injects `x-shard-fencing-token`.
-    //   2. Operator / Control Plane / Convergence APIs:
-    //      - `GET  /xds/snapshot`: raw human-readable `XdsSnapshot { version, routes }` for Dashboard & SRE debugging.
-    //      - `POST /xds/ack`:      records per-Envoy ACK version or NACK rollback version for config safety.
-    let xds_coord = coord.clone();
+    // Spawn Envoy v3 REST-xDS server on :18000
     let xds_app = Router::new()
-        .route(
-            "/xds/snapshot",
-            get(|State(c): State<Arc<SchedulerCoordinator>>| async move {
-                Json(c.xds.snapshot())
-            }),
-        )
-        .route(
-            "/v3/discovery:routes",
-            post(|State(c): State<Arc<SchedulerCoordinator>>| async move {
-                Json(c.xds.envoy_rds_v3_response())
-            }),
-        )
-        .route(
-            "/v3/discovery:clusters",
-            post(|State(c): State<Arc<SchedulerCoordinator>>| async move {
-                Json(c.xds.envoy_cds_v3_response())
-            }),
-        )
-        .route(
-            "/xds/ack",
-            post(
-                |State(c): State<Arc<SchedulerCoordinator>>, Json(body): Json<XdsAckBody>| async move {
-                    if let Some(reason) = body.nack_reason {
-                        let rollback = c.xds.handle_nack(&body.envoy_id, body.version, &reason);
-                        Json(serde_json::json!({ "status": "nack_recorded", "rollback_version": rollback }))
-                    } else {
-                        c.xds.handle_ack(&body.envoy_id, body.version);
-                        Json(serde_json::json!({ "status": "acked", "version": body.version }))
-                    }
-                },
-            ),
-        )
-        .with_state(xds_coord);
-
+        .route("/xds/snapshot", get(xds_snapshot_rpc::handle))
+        .route("/v3/discovery:routes", post(xds_routes_rpc::handle))
+        .route("/v3/discovery:clusters", post(xds_clusters_rpc::handle))
+        .route("/xds/ack", post(xds_ack_rpc::handle))
+        .with_state(coord.clone());
     let xds_addr = args.xds_addr;
     tokio::spawn(async move {
         if let Ok(listener) = tokio::net::TcpListener::bind(xds_addr).await {
@@ -195,41 +146,10 @@ async fn main() -> Result<()> {
     // Control API on :50052
     let control_app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route(
-            "/v1/nodes/register",
-            post(
-                |State(c): State<Arc<SchedulerCoordinator>>,
-                 Json(req): Json<RegisterNodeRequest>| async move {
-                    c.register_node(req, Utc::now().timestamp_millis());
-                    StatusCode::OK
-                },
-            ),
-        )
-        .route(
-            "/v1/nodes/heartbeat",
-            post(
-                |State(c): State<Arc<SchedulerCoordinator>>,
-                 Json(req): Json<HeartbeatRequest>| async move {
-                    let ok = c.record_heartbeat(req, Utc::now().timestamp_millis());
-                    Json(serde_json::json!({ "accepted": ok, "is_leader": c.is_leader() }))
-                },
-            ),
-        )
-        .route(
-            "/v1/nodes/:node_id/drain",
-            post(
-                |State(c): State<Arc<SchedulerCoordinator>>,
-                 Path(node_id): Path<String>| async move {
-                    match c.drain_node(&node_id).await {
-                        Ok(migrated) => (StatusCode::OK, Json(serde_json::json!({ "migrated": migrated }))),
-                        Err(e) => (
-                            StatusCode::CONFLICT,
-                            Json(serde_json::json!({ "error": e.to_string() })),
-                        ),
-                    }
-                },
-            ),
-        )
+        .route("/v1/leader", get(get_leader_rpc::handle))
+        .route("/v1/nodes/register", post(register_node_rpc::handle))
+        .route("/v1/nodes/heartbeat", post(heartbeat_node_rpc::handle))
+        .route("/v1/nodes/:node_id/drain", post(drain_node_rpc::handle))
         .with_state(coord);
 
     let listener = tokio::net::TcpListener::bind(args.control_addr).await?;

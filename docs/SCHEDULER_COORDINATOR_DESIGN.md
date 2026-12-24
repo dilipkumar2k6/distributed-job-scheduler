@@ -101,6 +101,51 @@ Both options provide `2/3` multi-AZ Raft majority quorum (`< 500ms` leader failo
      IF fencing_token < ?;
      ```
 
+### 2.2. Why a Single Primary Coordinator Is Critical (Usages, Failure Impact & Leader Discovery)
+
+Even though `scheduler-node` talks to `scheduler-coordinator` over RPC and ScyllaDB `shard_leases` enforces atomic single-row Paxos LWT fencing (`IF fencing_token < τ`), the system **strictly requires a single elected Primary (Leader) Coordinator per group** for all control-plane decisions.
+
+#### 1. What the Primary Owns (Write / Decision Plane vs. Read-Only xDS)
+
+| Responsibility | Primary-Only? | Why |
+| :--- | :--- | :--- |
+| **Node Registration & Heartbeats** (`POST /v1/nodes/register`, `POST /v1/nodes/heartbeat`) | **Yes (Strict)** | One authoritative view of which `scheduler-node`s are alive (`500ms` heartbeat, `1,500ms` dead-node threshold). |
+| **Shard Placement, Failover & `10s` Orphan Audit** | **Yes (Strict)** | Computes globally coherent AZ anti-affinity bin-packing and triggers `< 2.0s` crash failovers without competing writers. |
+| **Rebalance Churn-Cap Enforcement** (`max_rebalance_pct_per_min`) | **Yes (Strict)** | Enforces a single global voluntary-rebalance budget so scale-out events never trigger wheel rehydration storms. |
+| **Authoritative `shard_leases` Mutations** | **Yes (Strict)** | Monotonically bumps `fencing_token` (`τ -> τ+1`) in ScyllaDB via Paxos LWT. |
+| **Envoy xDS Route & Cluster Serving** (`/v3/discovery:routes`, `/v3/discovery:clusters`) | **Read-Only** | Safe even on standbys when synced from ScyllaDB `shard_leases`; the Primary serves the freshest `< 1ms` in-memory snapshot immediately after committing a lease change. |
+
+#### 2. Why ScyllaDB `shard_leases` Alone Cannot Replace a Single Primary
+ScyllaDB Paxos LWT (`IF fencing_token < τ`) guarantees **single-row atomic safety** (no two writers can corrupt the same row at the same instant), **not cluster-wide decision coherence**. If all 3 Coordinator replicas acted as active-active writers:
+1. **Heartbeat Split-Brain**: `scheduler-node-1` sends its `500ms` heartbeat to Coordinator Pod-A. Pod-B never sees that heartbeat, declares `scheduler-node-1` dead after `1,500ms`, and triggers a false failover.
+2. **Shard Ping-Pong / Livelock**: Pod-A assigns shard `42` to `node-1` (`τ=10`), Pod-B reassigns shard `42` to `node-2` (`τ=11`), and Pod-A moves it back (`τ=12`). Every ScyllaDB LWT succeeds, yet `scheduler-node`s thrash endlessly reloading timer wheels and Envoy xDS thrashes routing tables.
+3. **Churn-Cap & Anti-Affinity Bypass**: Three independent coordinators with separate local counters can move `3×` the allowed `max_rebalance_pct_per_min` budget simultaneously and violate per-tenant AZ anti-affinity.
+
+#### 3. Criticality & Blast Radius (What Happens When the Primary Crashes?)
+The Primary Coordinator is **critical for control-plane agility (failover & rebalancing), but is deliberately off the hot data path**:
+* **Hot Data Plane = 100% Uninterrupted (`0ms` downtime)**:
+  * `envoy-shard-router` keeps routing Band 1/2 staging and cancellation RPCs using its last-known RDS/CDS shard map cached in RAM.
+  * Healthy `scheduler-node`s keep ticking their in-memory Hierarchical Timing Wheels and dispatching due jobs to Kafka.
+  * `ingress-service` keeps accepting submissions and persisting Band 3 jobs to ScyllaDB.
+* **Control Plane = Brief `< 2s` Pause**:
+  * Only *new* node registrations, dead-node shard failovers, and voluntary rebalances pause until `etcd` expires the crashed leader's `2s` lease and a warm standby wins the atomic `POST /v3/kv/txn` (`create_revision == 0`) CAS lock, hydrates from ScyllaDB `shard_leases`, and resumes supervision.
+
+#### 4. Why `scheduler-node` Uses Both Coordinator RPCs AND ScyllaDB `shard_leases`
+`scheduler-node` intentionally uses a **dual-channel design**:
+1. **Coordinator RPCs (`POST /v1/nodes/register`, `POST /v1/nodes/heartbeat` every `500ms`)**: Push-based liveness & load telemetry (*"I am alive, in `AZ-a`, at `10.24.1.42:50051`, with capacity `C` and current load `L`"*).
+2. **ScyllaDB `shard_leases` (`500ms` reconciliation poll)**: Pull-based durable ownership (*"Which virtual shards do I currently own, and what is my authoritative `fencing_token` `τ`?"*). Reading leases directly from ScyllaDB guarantees **zero lost shard assignments** if the Primary crashes mid-reassignment and powers each node's `1,500ms` `CLOCK_MONOTONIC_RAW` split-brain self-fencing watchdog.
+
+#### 5. Leader Discovery Protocol (`etcd` + HTTP `409` Redirect + Headless StatefulSet DNS)
+* **Where Leader Identity Lives**: In `etcd` at `/scheduler/leaders/{group_id}` (value = winning coordinator pod's `node_id`, e.g., `scheduler-coordinator-0`). Contenders acquire leadership via atomic `POST /v3/kv/txn` (`create_revision == 0`); losing standbys immediately revoke their unused `etcd` lease.
+* **How `scheduler-node` Discovers & Pins the Primary**:
+  1. On startup (and after any failover), `scheduler-node` calls the ClusterIP Service `COORDINATOR_URL` (`http://scheduler-coordinator:50052`).
+  2. If Kubernetes load-balances the request to a **standby replica**, that standby reads `/scheduler/leaders/{group_id}` from `etcd` (`POST /v3/kv/range`) and rejects the write with **HTTP `409 Conflict`**:
+     ```json
+     { "error": "not leader", "is_leader": false, "leader_id": "scheduler-coordinator-0" }
+     ```
+  3. `scheduler-node` immediately redirects to the leader's pod-specific StatefulSet DNS via `COORDINATOR_HEADLESS_DOMAIN` (`http://scheduler-coordinator-0.scheduler-coordinator-headless:50052`) and pins that endpoint for subsequent `500ms` heartbeats until the next `409` or network error triggers automatic re-discovery.
+  4. Operators and diagnostic tools can also query `GET /v1/leader` on any coordinator pod (`{ "node_id", "is_leader", "leader_id" }`).
+
 ---
 
 ## 3. Shard Allocation Engine, Mathematical Invariants & Bin-Packing
