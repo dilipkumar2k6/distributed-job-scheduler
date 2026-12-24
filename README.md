@@ -36,13 +36,15 @@ docker compose up -d --build
 
 Open the interactive Control Plane Web UI: **http://localhost:8090/**
 
-### 2. Run All Unit & End-to-End Tests
+### 2. Run All Unit & In-Process Integration Tests
 
 ```bash
 docker build --target test --progress=plain .
 ```
 
-This compiles all 14 workspace packages and runs every unit test plus all **11 full-system E2E suites** (4-band routing, Claim-Check, 4-phase cancellation, recurring cron & self-healing, DLQ replay, chaos failover, WFQ fairness, HLC clock skew, and US/EU data sovereignty).
+This compiles all **15 workspace packages** and runs every unit test plus all **12 deterministic in-process integration suites** (`services/control-plane/tests/in_process_integration_test.rs`: 4-band routing, Claim-Check, 4-phase cancellation, recurring cron & self-healing, DLQ replay, chaos failover, WFQ fairness, HLC clock skew, US/EU data sovereignty, and P0/P1 restart hydration).
+
+> For real **live-cluster 5-region E2E tests** against Kubernetes, Envoy Geo-LB, regional Envoy v3 Shard-Routers, ScyllaDB, Redis, Kafka, and MinIO, see [Live 5-Region Sovereign E2E Suite (`tools/sovereign-e2e`)](#live-5-region-sovereign-e2e-suite-toolssovereign-e2e).
 
 ---
 
@@ -70,14 +72,15 @@ To stop the local stack: `docker compose down`.
 ## Repository Layout
 
 ```text
-├── Cargo.toml           # 14-package Rust workspace
-├── Dockerfile           # Multi-stage build (test runner + 8 slim runtime images)
+├── Cargo.toml           # 15-package Rust workspace
+├── Dockerfile           # Multi-stage build (test runner + 9 slim runtime images)
 ├── docker-compose.yml   # One-command local dev stack
 ├── proto/scheduler/v1/  # Versioned gRPC & wire contracts (jobs, envelope, stage, coordinator, lifecycle)
 ├── libs/                # 6 shared libraries (common-types, kafka-kit, redis-kit, scylla-kit, config-kit, telemetry-kit)
-├── services/            # 7 Rust microservices + unit & multi-stage E2E tests
+├── services/            # 7 Rust microservices + unit & in-process integration tests
 ├── tools/job-gen/       # Synthetic load & burst generator CLI
-├── deploy/k8s/          # Kubernetes manifests (3-AZ infra, services, HPAs, Geo-LB, 5-region environments)
+├── tools/sovereign-e2e/ # Live 5-region (3 US + 2 EU) Kubernetes Sovereign E2E test runner
+├── deploy/k8s/          # Kubernetes manifests (3-AZ infra, services, Envoy shard-router, HPAs, Geo-LB, e2e-job.yaml)
 └── docs/                # Canonical system design, microservice specs & architecture diagrams (assets/)
 ```
 
@@ -116,6 +119,36 @@ curl -i -H "x-client-jurisdiction: eu" http://localhost:8088/api/v1/analytics/su
 ```
 
 **Teardown:** `kind delete cluster --name scheduler-sovereign-5region`.
+
+---
+
+## Live 5-Region Sovereign E2E Suite (`tools/sovereign-e2e`)
+
+Unlike the fast in-process integration suite (`make test-docker`), **`tools/sovereign-e2e`** runs against the **real 5-region Kubernetes cluster** (`3 US + 2 EU`, 15 AZs) with **zero `InMemoryTest*` doubles**. It executes inside the cluster as a Kubernetes `Job` ([deploy/k8s/e2e-job.yaml](deploy/k8s/e2e-job.yaml)) with direct DNS access to `envoy-geo-lb.geo-edge:8088` and every regional namespace (`scheduler-us-east1`, `scheduler-us-central1`, `scheduler-us-west1`, `scheduler-eu-west1`, `scheduler-eu-east1`).
+
+### Run Against Your Live Cluster
+
+```bash
+# Build sovereign-e2e image, load into kind, run K8s Job, and stream test logs
+make e2e-live
+```
+
+Optional CLI / env flags on `sovereign-e2e`:
+- `--geo-lb-url <URL>` (`GEO_LB_URL`): override the Envoy Geo-LB endpoint.
+- `--suites e2e1,e2e3` (`E2E_SUITES`): run a subset of suites (empty runs `e2e1`–`e2e6`).
+- `--chaos` (`E2E_CHAOS=true`): also run `E2E-7` sovereign failover probes.
+
+### Covered Use Cases (`E2E-1` – `E2E-7`)
+
+| Suite | Use Cases & Real Storage Hops Verified |
+| :--- | :--- |
+| **`E2E-1`** *(5-Region Health & Sovereignty)* | Health-checks all **30 regional services** across 3 US + 2 EU regions (`ingress-service`, `scheduler-coordinator`, `scheduler-node`, `recurring-engine`, `control-plane`, `envoy-shard-router`). Submits US & EU jobs via `envoy-geo-lb:8088`, asserts `x-sovereign-jurisdiction: US\|EU`, queries **real ScyllaDB** across all 5 regions to prove **zero cross-border data leakage**, and verifies direct cross-border calls fail closed with **`HTTP 451`**. |
+| **`E2E-2`** *(Live Envoy v3 REST-xDS Shard-Router)* | Queries `scheduler-coordinator:18000` (`/v3/discovery:routes` RDS & `/v3/discovery:clusters` CDS) and live `envoy-shard-router:9901/config_dump` in both US and EU to confirm real Envoy converged on `scheduler_shard_routes` (`x-virtual-shard-id` routing + `x-shard-fencing-token` injection). |
+| **`E2E-3`** *(4-Band Routing, Claim-Check, Security & Dedup)* | Submits **Band 1** (`+200ms`), **Band 2** (`+5s`), **Band 3** (`+20s`), **Band 4** (`+45m`), and a **`> 2KB` S3/MinIO Claim-Check** payload in both US and EU. Verifies public API strips spoofed `job_id` (mints `job_<uuidv7>`), replays for Edge Redis idempotency dedup, checks real **Edge Redis** `job:raw:*`, and queries **real ScyllaDB** to confirm Band 3 & Band 4 are persisted while **Band 1 & Band 2 have 0 ScyllaDB rows** (complete ScyllaDB bypass). |
+| **`E2E-4`** *(4-Phase Distributed Cancellation)* | Submits a Band 3 job, cancels via `/v1/jobs/:tenant/:job/cancel`, asserts all 4 cancellation phases, verifies the tenant-namespaced **real Redis** tombstone (`cancelled:{tenant:job}`), and confirms **real ScyllaDB** `job_status = 'CANCELLED'`. |
+| **`E2E-5`** *(Recurring Engine & UUIDv5)* | Registers a cron/interval schedule on `recurring-engine` (EU), verifies durable persistence in **real ScyllaDB** `scheduler_strong.recurring_job_definitions`, verifies deterministic `job_rec_<uuidv5>` child projection over HTTP to `ingress-service:/internal/v1/jobs/batchSubmit`, and tests pause & series cancel. |
+| **`E2E-6`** *(Control Plane APIs & Isolation)* | Verifies all 5 decoupled Control Plane read APIs (`/api/v1/jobs`, `/api/v1/analytics`, `/api/v1/slo`, `/api/v1/xds`, `/api/v1/dlq`) in both US and EU regions. |
+| **`E2E-7`** *(Sovereign Failover — `--chaos`)* | Probes `envoy-geo-lb:8088` under regional pod scale-down to confirm US traffic fails over strictly within US (`us-east1` → `us-central1` → `us-west1`) and EU traffic strictly within EU (`europe-west1` → `europe-east1`). |
 
 ---
 

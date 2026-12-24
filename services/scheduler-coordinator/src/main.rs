@@ -140,7 +140,14 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Spawn Envoy Delta-xDS & Native Envoy v3 REST-xDS server on :18000
+    // Spawn Envoy xDS server on :18000 exposing two paired API groups backed by the same
+    // in-memory `XdsControlPlane` state:
+    //   1. Native Envoy v3 REST-xDS (polled by `envoy-shard-router` every 1s):
+    //      - `POST /v3/discovery:clusters` (CDS): registers each owning `scheduler-node` pod (:50051).
+    //      - `POST /v3/discovery:routes`   (RDS): maps `x-virtual-shard-id` -> CDS cluster + injects `x-shard-fencing-token`.
+    //   2. Operator / Control Plane / Convergence APIs:
+    //      - `GET  /xds/snapshot`: raw human-readable `XdsSnapshot { version, routes }` for Dashboard & SRE debugging.
+    //      - `POST /xds/ack`:      records per-Envoy ACK version or NACK rollback version for config safety.
     let xds_coord = coord.clone();
     let xds_app = Router::new()
         .route(
@@ -149,15 +156,12 @@ async fn main() -> Result<()> {
                 Json(c.xds.snapshot())
             }),
         )
-        // Native Envoy v3 REST-xDS RDS endpoint: returns `x-virtual-shard-id` header-match routes
-        // and injects `x-shard-fencing-token` for the regional `envoy-shard-router` Smart LB.
         .route(
             "/v3/discovery:routes",
             post(|State(c): State<Arc<SchedulerCoordinator>>| async move {
                 Json(c.xds.envoy_rds_v3_response())
             }),
         )
-        // Native Envoy v3 REST-xDS CDS endpoint: returns one `STRICT_DNS` cluster per owning `scheduler-node`.
         .route(
             "/v3/discovery:clusters",
             post(|State(c): State<Arc<SchedulerCoordinator>>| async move {

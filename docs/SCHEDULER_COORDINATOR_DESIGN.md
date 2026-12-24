@@ -168,6 +168,56 @@ To keep Envoy's RAM table fresh without restarting Envoy or shipping a huge full
 * **Lock-Free Snapshot & Incremental Diffing**: Maintains `ArcSwap<XdsSnapshot>` versioned by monotonic `version_info = v<N>`; every `shard_leases` LWT commit broadcasts only the changed shard delta over `tokio::sync::broadcast` to all connected Envoy proxies.
 * **ACK / NACK Rollback & 30s Safety Audit**: If Envoy returns a `NACK` (invalid delta), Envoy safely stays on `v<N-1>` and increments `coordinator_xds_nack_total`. Every `30s`, the coordinator reconciles its xDS snapshot against ScyllaDB `shard_leases` to heal any missed push.
 
+### 5.4. Current Implementation: Native Envoy v3 REST-xDS (`api_type: REST`) vs. gRPC Delta-xDS
+In the current codebase and Kubernetes manifests, `scheduler-coordinator:18000` implements Envoy's official **v3 REST-JSON xDS** transport (`api_type: REST`, `transport_api_version: V3`) paired with a regional 3-AZ **`envoy-shard-router`** deployment (`deploy/k8s/services/envoy-shard-router/`):
+
+```text
+ScyllaDB (scheduler_strong.shard_leases)
+        ▲
+        │  1. Authoritative LWT writes & 30s reconciliation (CQL)
+scheduler-coordinator (:18000 — in-memory XdsControlPlane)
+        │
+        │  2. Envoy v3 REST-xDS (POST /v3/discovery:routes & :clusters, refresh_delay: 1s)
+        ▼
+envoy-shard-router (:15001 — 3-AZ Deployment, caches routes in local RAM)
+        │
+        │  3. Hot data-plane RPCs: Ingress sends x-virtual-shard-id -> Envoy injects x-shard-fencing-token
+        ▼
+scheduler-node (:50051 — validates fencing token & inserts into Timing Wheel)
+```
+
+* **Why Envoy never queries ScyllaDB directly**: Envoy has no CQL driver and speaks only xDS. Pulling from `scheduler-coordinator:18000` reads directly from coordinator RAM (zero ScyllaDB fan-out even with 50+ Envoy pods), and Envoy caches the last-known-good table in its own RAM so data-plane routing continues uninterrupted even if `scheduler-coordinator` restarts.
+* **The 4 xDS Endpoints on `scheduler-coordinator:18000` (Purpose & How They Relate)**:
+
+  All 4 endpoints read from (or report back to) the exact same in-memory `XdsControlPlane` state (`services/scheduler-coordinator/src/xds_server.rs`), split into **two pairs**:
+
+  | Endpoint | Method | Caller | Protocol Role & Purpose |
+  | :--- | :---: | :--- | :--- |
+  | **`/v3/discovery:clusters`** | `POST` | `envoy-shard-router` *(auto, every `1s`)* | **Envoy v3 CDS (Cluster Discovery — *"Where are the nodes?"*)**: Returns one `STRICT_DNS` Envoy `Cluster` per unique owning `scheduler-node` pod (e.g., `scheduler_node_scheduler_node_0 → scheduler-node-0.scheduler-node-headless:50051`). |
+  | **`/v3/discovery:routes`** | `POST` | `envoy-shard-router` *(auto, every `1s`)* | **Envoy v3 RDS (Route Discovery — *"Which shard goes to which node?"*)**: Returns `RouteConfiguration` (`scheduler_shard_routes`) mapping `x-virtual-shard-id: <shard_id>` → the matching CDS cluster name, and stamps `x-shard-fencing-token: <τ>` onto upstream requests. |
+  | **`/xds/snapshot`** | `GET` | Control Plane Dashboard / SREs / E2E tests | **Diagnostic Snapshot**: Returns the raw human-readable `XdsSnapshot { version, routes }` JSON (not consumed by stock Envoy; powers the Dashboard's *Cluster & SLOs* topology view and debugging). |
+  | **`/xds/ack`** | `POST` | Custom xDS clients / tests / future gRPC ADS | **ACK / NACK Version Tracker**: Accepts `{ envoy_id, version, nack_reason? }` to record each proxy's converged version or record a `NACK` and return the last-known-good `rollback_version` without corrupting live routing. |
+
+  **How CDS and RDS work together in Envoy**:
+  1. **CDS (`/v3/discovery:clusters`)** registers the upstream destinations (`scheduler_node_*` clusters and their `:50051` endpoints).
+  2. **RDS (`/v3/discovery:routes`)** references those exact cluster names in its `x-virtual-shard-id` header-match rules.
+  3. Because both are rendered from the same `XdsControlPlane` lock with the same monotonic `version_info`, every cluster referenced by RDS is guaranteed to exist in CDS; `/xds/snapshot` exposes that exact underlying table for operators, and `/xds/ack` tracks proxy convergence/rollback against those version numbers.
+* **Ingress & Scheduler Node Integration**:
+  * `ingress-service` (`ENVOY_XDS_ROUTER_URL=http://envoy-shard-router:15001`) is **100% blind** to `scheduler-node` pod hostnames; `batch_submit_jobs` and `cancel_job` simply send `x-virtual-shard-id: <shard_id>` to Envoy.
+  * `scheduler-node` (`POST /v1/stage`) reads `x-shard-fencing-token` injected by Envoy RDS whenever `req.fencing_token == 0`.
+* **REST-xDS vs. gRPC Delta-xDS (Detailed Comparison)**:
+
+| Dimension | v3 REST-xDS (`api_type: REST`) *(implemented)* | v3 gRPC Delta-xDS (`api_type: DELTA_GRPC`) *(future upgrade)* |
+| :--- | :--- | :--- |
+| **Transport & Wire Format** | Standard HTTP/1.1 or HTTP/2 `POST` with JSON payloads (`/v3/discovery:routes`, `/v3/discovery:clusters`). | Persistent bidirectional HTTP/2 gRPC stream (`AggregatedDiscoveryService::DeltaAggregatedResources`) with binary Protobuf. |
+| **Push vs. Pull** | **Pull (Polling)**: Envoy polls `scheduler-coordinator:18000` on a fixed timer (`refresh_delay: 1s`). | **Push (Event-Driven)**: Coordinator pushes updates immediately the instant a shard lease commits in ScyllaDB. |
+| **Payload Model** | **State-of-the-World (SOTW)**: Every response sends the full list of all shard routes/clusters for the region. | **Incremental Delta**: Sends **only** the changed shard(s) (`resources` upserted + `removed_resources` deleted). |
+| **Failover Convergence** | `~1s` worst-case (bounded by `refresh_delay: 1s`, plus `409 Conflict` fast retry if an in-flight RPC hits the old node). | **`< 50ms`** across all Envoy pods simultaneously. |
+| **Bandwidth & CPU at Scale** | Great for `64–1,024` shards per region (`~50–200 KB` JSON per poll). Becomes heavy at `10,000+` shards × `50+` Envoy pods. | Scales effortlessly to `10,000+` shards × `100+` Envoy pods because each failover sends a tiny `< 1 KB` protobuf delta. |
+| **ACK / NACK Rollback** | Envoy validates the full JSON snapshot; if invalid, retains previous routes and retries on next poll. | Native per-nonce `DeltaDiscoveryRequest` ACK/NACK over the live gRPC stream with instant rollback tracking. |
+| **Implementation Complexity** | Low — works natively with stock `envoyproxy/envoy:v1.31-latest` and plain Axum JSON handlers (zero Envoy protobuf codegen). | Medium — requires compiling `envoy-api` / `data-plane-api` `.proto` definitions with `tonic` + `prost`. |
+| **When to Upgrade** | Ideal for local/regional clusters (`<= 1,024` shards) where `1s` route refresh + `409` retry meets SLOs. | Upgrade to `DELTA_GRPC` when scaling beyond `2,048+` shards/region or targeting `< 50ms` zero-retry failover convergence. |
+
 ---
 
 ## 6. Declarative Configuration Plane (`etcd` Watch + Immutable Fallback)
