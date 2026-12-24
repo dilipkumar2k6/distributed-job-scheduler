@@ -24,19 +24,11 @@ A multi-AZ, multi-region **Distributed Job Scheduler** written in Rust and deplo
 
 ---
 
-## Quick Start (30 Seconds)
+## Quick Start (End-to-End Kubernetes)
 
-**Prerequisites:** [Docker](https://orbstack.dev/) (or Docker Desktop). *No local Rust toolchain required.*
+**Prerequisites:** [Docker](https://orbstack.dev/) (or Docker Desktop), `kind`, `kubectl`, and `jq` (`brew install kind kubectl jq`). *No local Rust toolchain required.*
 
-### 1. Run the Full Stack Locally
-
-```bash
-docker compose up -d --build
-```
-
-Open the interactive Ops Dashboard Web UI: **http://localhost:8090/**
-
-### 2. Run All Unit & In-Process Integration Tests
+### 1. Run All Unit & In-Process Integration Tests
 
 ```bash
 docker build --target test --progress=plain .
@@ -44,13 +36,15 @@ docker build --target test --progress=plain .
 
 This compiles all **16 workspace packages** (including `libs/proto-gen` generated from `proto/`) and runs every unit test plus all **12 deterministic in-process integration suites** (`services/ops-dashboard/tests/in_process_integration_test.rs`: 4-band routing, Claim-Check, 4-phase cancellation, recurring cron & self-healing, DLQ replay, chaos failover, WFQ fairness, HLC clock skew, US/EU data sovereignty, and P0/P1 restart hydration).
 
-> For real **live-cluster 5-region E2E tests** against Kubernetes, Envoy Geo-LB, regional Envoy v3 Shard-Routers, ScyllaDB, Redis, Kafka, and MinIO, see [Live 5-Region Sovereign E2E Suite (`tools/sovereign-e2e`)](#live-5-region-sovereign-e2e-suite-toolssovereign-e2e).
+### 2. Deploy the Full 5-Region Sovereign Kubernetes Cluster (`kind`)
+
+See [Local Kubernetes Deployment (`kind` — 5-Region Data Sovereignty)](#local-kubernetes-deployment-kind--5-region-data-sovereignty) below to spin up all 5 regions (3 US + 2 EU), Envoy Geo-LB, regional Envoy v3 gRPC Delta-xDS Shard-Routers, ScyllaDB, Redis, Kafka, and MinIO, then run `make e2e-live` for full live-cluster verification.
 
 ---
 
-## Try It in the Web UI (`http://localhost:8090/`)
+## Try It in the Ops Dashboard Web UI (`http://localhost:8088/`)
 
-Once `docker compose up -d` is running, test every workflow directly from the dashboard:
+Once the Kubernetes cluster is deployed and `envoy-geo-lb` is port-forwarded (`kubectl port-forward -n geo-edge svc/envoy-geo-lb 8088:8088 9901:9901`), open **http://localhost:8088/** (or port-forward any regional `ops-dashboard` on `:8090`) to test every workflow:
 
 1. **Submit a Job & Test Deduplication** *(Tab 1 — Submit Job)*
    - Click **Submit Job** with delay `0s` (Band 1 Immediate) → inspect the returned `job_id`, `band`, and `virtual_shard_id`.
@@ -65,8 +59,6 @@ Once `docker compose up -d` is running, test every workflow directly from the da
 5. **Inspect SLOs & Shard Topology** *(Tab 5 — Cluster & SLOs)*
    - Inspect live multi-window SRE error-budget burn rates and the Envoy Delta-xDS shard routing snapshot.
 
-To stop the local stack: `docker compose down`.
-
 ---
 
 ## Repository Layout
@@ -74,7 +66,6 @@ To stop the local stack: `docker compose down`.
 ```text
 ├── Cargo.toml           # 16-package Rust workspace
 ├── Dockerfile           # Multi-stage build (test runner + 9 slim runtime images)
-├── docker-compose.yml   # One-command local dev stack
 ├── proto/               # Versioned gRPC contracts (`scheduler/v1/*.proto` + Envoy v3 Delta-xDS protos)
 ├── libs/                # 7 shared libraries (common-types, proto-gen, kafka-kit, redis-kit, scylla-kit, config-kit, telemetry-kit)
 ├── services/            # 7 Rust microservices + unit & in-process integration tests
