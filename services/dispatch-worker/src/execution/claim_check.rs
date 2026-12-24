@@ -60,6 +60,7 @@ impl PayloadResolver {
         // Tier 2 (cache miss): fetch from regional object gateway and populate bounded LRU.
         let fetch_url = self.translate_uri(uri);
         let resp = self.http.get(&fetch_url).send().await?;
+        // Validate HTTP response and cache fetched payload bytes in the local LRU.
         if !resp.status().is_success() {
             return Err(anyhow!(
                 "claim-check fetch failed ({}) for {}",
@@ -74,6 +75,7 @@ impl PayloadResolver {
 
     /// Maps `s3://bucket/key` or `gs://bucket/key` onto the regional S3/MinIO HTTP gateway.
     fn translate_uri(&self, uri: &str) -> String {
+        // Pass HTTP(S) URLs through verbatim; rewrite s3://, gs://, or relative keys onto the regional gateway.
         if uri.starts_with("http://") || uri.starts_with("https://") {
             uri.to_string()
         } else if let Some(rest) = uri.strip_prefix("s3://") {

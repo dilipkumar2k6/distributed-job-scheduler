@@ -21,13 +21,25 @@ service SchedulerCoordinatorService {
   // Marks a Scheduler Node as draining for planned maintenance / rolling upgrades and migrates
   // all of its owned shards cross-AZ with bumped fencing tokens (τ -> τ + 1).
   rpc DrainNode(DrainNodeRequest) returns (DrainNodeResponse);
+
+  // Returns this Coordinator replica's leadership state and the active 3-AZ etcd Raft leader ID.
+  rpc GetLeader(GetLeaderRequest) returns (GetLeaderResponse);
+}
+
+message GetLeaderRequest {}
+
+message GetLeaderResponse {
+  bool is_leader = 1;
+  string coordinator_id = 2;
+  string leader_id = 3;
 }
 
 // Initial registration payload sent when a Scheduler Node pod boots.
 message RegisterSchedulerNodeRequest {
   string node_id = 1;           // Unique pod/node identifier (e.g., Kubernetes metadata.name)
   string availability_zone = 2; // Cloud AZ label (e.g., "us-central1-a") for cross-AZ anti-affinity
-  string endpoint = 3;          // Internal gRPC/HTTP staging endpoint (e.g., "10.24.1.42:50051")
+  string endpoint = 3;          // Internal gRPC staging endpoint (e.g., "10.24.1.42:50051")
+  uint32 capacity_shards = 4;   // Maximum virtual shards this node can host
 }
 
 // Authoritative ownership descriptor for a single virtual compute shard.
@@ -51,6 +63,7 @@ message NodeLoadMetrics {
   uint64 wheel_task_count = 2; // Total tasks currently staged in this node's Hierarchical Timing Wheel
   double cpu_utilization = 3;  // Normalized CPU utilization (0.0 - 1.0)
   double dispatch_qps = 4;     // Recent outbound Kafka dispatch rate (tasks/sec)
+  double ram_utilization = 5;  // Normalized RAM utilization (0.0 - 1.0)
 }
 
 // 500ms liveness heartbeat from a Scheduler Node to its Zonal Coordinator.
@@ -67,6 +80,7 @@ message HeartbeatResponse {
   int64 server_time_ms = 2;                     // Coordinator wall-clock timestamp (for clock-skew monitoring)
   repeated ShardAssignment newly_assigned = 3;  // New shards this node must rehydrate and take over
   repeated string revoked_shard_ids = 4;        // Shards this node must immediately stop firing and drop
+  string leader_id = 5;                         // Active leader ID (populated on standby redirect)
 }
 
 // Confirmation sent once a Scheduler Node completes < 2s crash-recovery rehydration for a shard.

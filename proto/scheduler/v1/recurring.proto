@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+package scheduler.v1;
+
+import "scheduler/v1/envelope.proto";
+import "scheduler/v1/jobs.proto";
+
+// Recurring & Cron Schedule Lifecycle gRPC API hosted by `recurring-engine` (`:50053`).
+service RecurringScheduleService {
+  rpc ListSchedules(ListSchedulesRequest) returns (ListSchedulesResponse);
+  rpc CreateSchedule(CreateScheduleRequest) returns (CreateScheduleResponse);
+  rpc PauseSchedule(ScheduleIdRequest) returns (ScheduleMutationResponse);
+  rpc ResumeSchedule(ScheduleIdRequest) returns (ScheduleMutationResponse);
+  rpc CancelScheduleSeries(ScheduleIdRequest) returns (ScheduleMutationResponse);
+  rpc HandleBaton(HandleBatonRequest) returns (HandleBatonResponse);
+}
+
+message RecurringScheduleProto {
+  string schedule_id = 1;
+  string tenant_id = 2;
+  string schedule_expr = 3;
+  PriorityTier priority_tier = 4;
+  ExecutionTarget execution_target = 5;
+  bytes payload_bytes = 6;
+  RetryPolicy retry_policy = 7;
+  string overlap_policy = 8; // "SKIP" | "QUEUE" | "REPLACE"
+  string misfire_policy = 9; // "SKIP_MISSED" | "FIRE_ONE" | "FIRE_ALL"
+  uint64 max_runs = 10;      // 0 = unlimited
+  int64 end_epoch_ms = 11;   // 0 = no end
+  uint64 runs_projected = 12;
+  string status = 13;        // "ACTIVE" | "PAUSED" | "CANCELLED" | "COMPLETED"
+  int64 last_projected_epoch_ms = 14;
+  string active_child_job_id = 15;
+}
+
+message ListSchedulesRequest {}
+
+message ListSchedulesResponse {
+  repeated RecurringScheduleProto schedules = 1;
+}
+
+message CreateScheduleRequest {
+  RecurringScheduleProto schedule = 1;
+}
+
+message CreateScheduleResponse {
+  RecurringScheduleProto schedule = 1;
+  repeated SubmitJobResult projected = 2;
+}
+
+message ScheduleIdRequest {
+  string schedule_id = 1;
+}
+
+message ScheduleMutationResponse {
+  RecurringScheduleProto schedule = 1;
+}
+
+message HandleBatonRequest {
+  string schedule_id = 1;
+  int64 fired_epoch_ms = 2;
+}
+
+message HandleBatonResponse {
+  repeated SubmitJobResult projected = 1;
+}

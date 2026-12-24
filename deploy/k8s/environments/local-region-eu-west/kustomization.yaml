@@ -11,7 +11,7 @@ resources:
   - ../../services/envoy-shard-router
   - ../../services/ingress-service
   - ../../services/recurring-engine
-  - ../../services/control-plane
+  - ../../services/ops-dashboard
   - ../../observability
 patches:
   - target:
@@ -47,7 +47,7 @@ patches:
         value: "europe-west1"
   - target:
       kind: Deployment
-      name: control-plane
+      name: ops-dashboard
     patch: |-
       - op: replace
         path: /spec/template/spec/containers/0/env/0/value

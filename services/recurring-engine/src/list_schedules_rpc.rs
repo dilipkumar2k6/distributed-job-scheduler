@@ -1,12 +1,23 @@
-//! `GET /v1/schedules` RPC handler.
+//! gRPC `RecurringScheduleService/ListSchedules` RPC handler (`:50053`).
 //!
-//! Lists all active and paused recurring schedules tracked by this `RecurringEngine`.
+//! **Invoked by**: External client SDKs, `ops-dashboard`, and `tools/sovereign-e2e`
+//! querying active and paused recurring schedules.
 
-use crate::engine::{RecurringEngine, RecurringSchedule};
-use axum::{extract::State, Json};
+use crate::proto_conv::schedule_to_proto;
+use crate::recurring_engine::RecurringEngine;
+use proto_gen::scheduler::v1 as pb;
 use std::sync::Arc;
+use tonic::{Request, Response, Status};
 
-/// Handles `GET /v1/schedules`.
-pub async fn handle(State(engine): State<Arc<RecurringEngine>>) -> Json<Vec<RecurringSchedule>> {
-    Json(engine.list_schedules())
+/// Handles `scheduler.v1.RecurringScheduleService/ListSchedules`.
+pub async fn handle(
+    engine: &Arc<RecurringEngine>,
+    _request: Request<pb::ListSchedulesRequest>,
+) -> Result<Response<pb::ListSchedulesResponse>, Status> {
+    let schedules = engine
+        .list_schedules()
+        .iter()
+        .map(schedule_to_proto)
+        .collect();
+    Ok(Response::new(pb::ListSchedulesResponse { schedules }))
 }

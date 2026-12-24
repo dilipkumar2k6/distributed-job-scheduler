@@ -49,6 +49,7 @@ impl DispatchProducer for KafkaDispatchProducer {
         payload: &[u8],
         headers: &HashMap<String, String>,
     ) -> Result<()> {
+        // Marshal custom Kafka headers (partition class, defer metadata, fencing token) onto the record.
         let mut exact_headers = OwnedHeaders::new();
         for (k, v) in headers {
             exact_headers = exact_headers.insert(Header {
@@ -100,6 +101,8 @@ impl DispatchProducer for DualClusterDispatchProducer {
         payload: &[u8],
         headers: &HashMap<String, String>,
     ) -> Result<()> {
+        // Route latency-critical Tier 0 & ephemeral staging topics to `kafka-realtime`;
+        // all other dispatch, deferred, DLQ, and lifecycle topics go to `kafka-bulk`.
         if Self::is_realtime_topic(topic) {
             self.realtime.send(topic, key, payload, headers).await
         } else {

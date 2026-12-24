@@ -41,11 +41,13 @@ impl EdgeStore for InMemoryTestEdgeStore {
         let key = edge_idemp_key(tenant_id, idempotency_key);
         let now = Instant::now();
         let mut guard = self.state.lock();
+        // Return the existing job_id if an unexpired idempotency claim already exists.
         if let Some((existing, exp)) = guard.idemp.get(&key) {
             if *exp > now {
                 return Ok((existing.clone(), true));
             }
         }
+        // Otherwise atomically claim the key for `candidate_job_id` with a >= 1s TTL.
         guard.idemp.insert(
             key,
             (

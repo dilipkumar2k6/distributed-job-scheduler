@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "libs/common-types",
+    "libs/proto-gen",
     "libs/kafka-kit",
     "libs/redis-kit",
     "libs/config-kit",
@@ -13,7 +14,7 @@ members = [
     "services/scheduler-node",
     "services/ingress-service",
     "services/recurring-engine",
-    "services/control-plane",
+    "services/ops-dashboard",
     "tools/job-gen",
     "tools/sovereign-e2e",
 ]
@@ -24,7 +25,13 @@ edition = "2021"
 
 [workspace.dependencies]
 tokio = { version = "1.42", features = ["full"] }
+tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
+tonic = "0.12"
+tonic-build = "0.12"
+tonic-health = "0.12"
+prost = "0.13"
+prost-types = "0.13"
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -51,6 +58,7 @@ scylla = "0.14"
 
 # Internal workspace crates
 common-types = { path = "libs/common-types" }
+proto-gen = { path = "libs/proto-gen" }
 kafka-kit = { path = "libs/kafka-kit" }
 redis-kit = { path = "libs/redis-kit" }
 config-kit = { path = "libs/config-kit" }

@@ -99,11 +99,13 @@ impl HierarchicalTimingWheel {
     /// Inserts a task into the appropriate wheel tier iff `job_id` is not already staged
     /// for `virtual_shard_id`. Returns `true` if newly inserted, `false` if deduplicated.
     pub fn insert_if_absent(&self, task: StagedTask, now_ms: i64) -> bool {
+        // O(1) per-shard deduplication across Feeder 1 (push) and Feeder 2 (frontier/recovery loader).
         let dedup = self.shard_dedup(task.virtual_shard_id);
         if !dedup.insert(task.envelope.job_id.clone()) {
             return false;
         }
 
+        // Allocate a monotonic payload slot and pack a cache-line-aligned 64B index entry.
         let slot = self
             .next_slot
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -131,6 +133,7 @@ impl HierarchicalTimingWheel {
             .insert(task.envelope.job_id.clone(), (task.virtual_shard_id, slot));
         self.payloads.insert(slot, task);
 
+        // Place the compact entry into the finest wheel tier covering its remaining delay.
         self.place_entry(entry, now_ms);
         true
     }
@@ -162,6 +165,8 @@ impl HierarchicalTimingWheel {
     /// Phase 2 Cancellation: O(1) eviction from the side payload table & dedup set.
     /// The compact wheel entry becomes a harmless no-op tombstone when popped.
     pub fn evict_job(&self, job_id: &str) -> bool {
+        // Remove from reverse index, side payload table, and shard dedup set; any remaining
+        // CompactTaskEntry in a wheel bucket becomes a harmless tombstone skipped on pop.
         if let Some((_, (shard_id, slot))) = self.job_to_slot.remove(job_id) {
             self.payloads.remove(&slot);
             if let Some(dedup) = self.dedup_by_shard.get(&shard_id) {
@@ -201,6 +206,7 @@ impl HierarchicalTimingWheel {
                 }
                 cascaded += 1;
             }
+            // Flush grouped batches into destination Wheel 0 / Wheel 1 buckets with one lock per bucket.
             for (idx, mut batch) in grouped_w0 {
                 self.wheel0_10ms[idx].lock().append(&mut batch);
             }
@@ -213,6 +219,8 @@ impl HierarchicalTimingWheel {
 
     /// Pops all due tasks (`scheduled_epoch_ms <= now_ms`) from **Wheel 0** (10ms Tier 0 wheel).
     pub fn pop_due_wheel0(&self, now_ms: i64) -> Vec<StagedTask> {
+        // Scan all 100 × 10ms buckets, popping entries with `scheduled_epoch_ms <= now_ms`
+        // and retaining future entries in place.
         let mut due = Vec::new();
         for bucket in &self.wheel0_10ms {
             let mut guard = bucket.lock();
@@ -242,6 +250,8 @@ impl HierarchicalTimingWheel {
 
     /// Pops all due tasks (`scheduled_epoch_ms <= now_ms`) from **Wheel 1** (1s dispatch wheel).
     pub fn pop_due_wheel1(&self, now_ms: i64) -> Vec<StagedTask> {
+        // Scan all 60 × 1s buckets, popping entries with `scheduled_epoch_ms <= now_ms`
+        // and retaining future entries in place.
         let mut due = Vec::new();
         for bucket in &self.wheel1_1s {
             let mut guard = bucket.lock();

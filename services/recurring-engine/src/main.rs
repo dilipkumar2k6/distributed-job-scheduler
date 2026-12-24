@@ -1,28 +1,29 @@
-//! Recurring Engine HTTP binary serving schedule lifecycle APIs (`/v1/schedules`, pause, resume)
-//! and the `/v1/baton` endpoint for projecting subsequent recurring occurrences via `IngressService`.
+//! Recurring Engine pure `tonic` gRPC binary serving `scheduler.v1.RecurringScheduleService`
+//! on `:50053`, Kafka baton consumer (`jobs.recurring.project`), 30s stall reconciler, and
+//! Prometheus `/metrics` on `:9096`.
 
 use anyhow::Result;
-use axum::{
-    routing::{get, post},
-    Router,
-};
 use chrono::Utc;
 use clap::Parser;
-use ingress_service::batch_submit_client::{BatchSubmitClient, HttpBatchSubmitClient};
+use ingress_service::batch_submit_client::{BatchSubmitClient, GrpcBatchSubmitClient};
 use ingress_service::in_memory_test_claim_check_store::InMemoryTestClaimCheckStore;
 use ingress_service::in_memory_test_scheduler_node_router::InMemoryTestSchedulerNodeRouter;
 use ingress_service::ingress_service::IngressService;
 use ingress_service::payload_offload_store::{ClaimCheckStore, S3ClaimCheckStore};
-use ingress_service::scheduler_node_router::{HttpSchedulerNodeRouter, SchedulerNodeRouter};
+use ingress_service::scheduler_node_router::{GrpcSchedulerNodeRouter, SchedulerNodeRouter};
 use kafka_kit::build_consumer_config;
 use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
 use kafka_kit::producer::{DispatchProducer, KafkaDispatchProducer};
+use proto_gen::scheduler::v1 as pb;
+use proto_gen::scheduler::v1::recurring_schedule_service_server::{
+    RecurringScheduleService, RecurringScheduleServiceServer,
+};
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::Message;
-use recurring_engine::engine::{RecurringBaton, RecurringEngine};
+use recurring_engine::recurring_engine::{RecurringBaton, RecurringEngine};
 use recurring_engine::{
-    create_schedule_rpc, handle_baton_rpc, list_schedules_rpc, pause_schedule_rpc,
-    resume_schedule_rpc,
+    cancel_schedule_rpc, create_schedule_rpc, handle_baton_rpc, list_schedules_rpc,
+    pause_schedule_rpc, resume_schedule_rpc,
 };
 use redis_kit::in_memory_test_edge_store::InMemoryTestEdgeStore;
 use redis_kit::in_memory_test_lease_store::InMemoryTestLeaseStore;
@@ -33,6 +34,7 @@ use scylla_kit::{ScyllaShardStore, ShardStore};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use telemetry_kit::{init_tracing, serve_metrics, WorkerMetrics};
+use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 #[derive(Parser, Debug)]
@@ -54,17 +56,65 @@ struct Args {
     s3_endpoint: String,
     #[arg(long, env = "S3_BUCKET", default_value = "scheduler-claim-check")]
     s3_bucket: String,
-    /// Production Ingress Service base URL (e.g. `http://ingress-service:8080`).
-    /// When set, `recurring-engine` submits projected UUIDv5 children over HTTP to
-    /// `/internal/v1/jobs/batchSubmit` instead of embedding an in-process `IngressService`.
+    /// Production Ingress Service gRPC URL (e.g. `http://ingress-service:50050`).
     #[arg(long, env = "INGRESS_SERVICE_URL", default_value = "")]
     ingress_service_url: String,
     #[arg(long, env = "SCHEDULER_NODE_PORT", default_value_t = 50051)]
     scheduler_node_port: u16,
-    #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:8082")]
+    #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:50053")]
     listen_addr: SocketAddr,
     #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9096")]
     metrics_addr: SocketAddr,
+}
+
+/// Thin `tonic` gRPC service adapter delegating each RPC to its dedicated module.
+struct RecurringGrpcServer {
+    engine: Arc<RecurringEngine>,
+}
+
+#[tonic::async_trait]
+impl RecurringScheduleService for RecurringGrpcServer {
+    async fn list_schedules(
+        &self,
+        request: Request<pb::ListSchedulesRequest>,
+    ) -> Result<Response<pb::ListSchedulesResponse>, Status> {
+        list_schedules_rpc::handle(&self.engine, request).await
+    }
+
+    async fn create_schedule(
+        &self,
+        request: Request<pb::CreateScheduleRequest>,
+    ) -> Result<Response<pb::CreateScheduleResponse>, Status> {
+        create_schedule_rpc::handle(&self.engine, request).await
+    }
+
+    async fn pause_schedule(
+        &self,
+        request: Request<pb::ScheduleIdRequest>,
+    ) -> Result<Response<pb::ScheduleMutationResponse>, Status> {
+        pause_schedule_rpc::handle(&self.engine, request).await
+    }
+
+    async fn resume_schedule(
+        &self,
+        request: Request<pb::ScheduleIdRequest>,
+    ) -> Result<Response<pb::ScheduleMutationResponse>, Status> {
+        resume_schedule_rpc::handle(&self.engine, request).await
+    }
+
+    async fn cancel_schedule_series(
+        &self,
+        request: Request<pb::ScheduleIdRequest>,
+    ) -> Result<Response<pb::ScheduleMutationResponse>, Status> {
+        cancel_schedule_rpc::handle(&self.engine, request).await
+    }
+
+    async fn handle_baton(
+        &self,
+        request: Request<pb::HandleBatonRequest>,
+    ) -> Result<Response<pb::HandleBatonResponse>, Status> {
+        handle_baton_rpc::handle(&self.engine, request).await
+    }
 }
 
 #[tokio::main]
@@ -72,7 +122,6 @@ async fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
 
-    // Wire production infrastructure clients when configured; fall back to in-memory stores for local runs.
     let store: Arc<dyn ShardStore> = if args.scylla_contact_points.trim().is_empty() {
         Arc::new(InMemoryTestShardStore::new())
     } else {
@@ -88,10 +137,8 @@ async fn main() -> Result<()> {
 
     let ingress_client: Arc<dyn BatchSubmitClient> = if !args.ingress_service_url.trim().is_empty()
     {
-        // Production decoupled microservice mode: call `ingress-service` over HTTP
-        // (`/internal/v1/jobs/batchSubmit`) instead of embedding storage/broker clients here.
-        info!(url = %args.ingress_service_url, "recurring-engine using remote HttpBatchSubmitClient");
-        Arc::new(HttpBatchSubmitClient::new(&args.ingress_service_url)?)
+        info!(url = %args.ingress_service_url, "recurring-engine using remote GrpcBatchSubmitClient");
+        Arc::new(GrpcBatchSubmitClient::new(&args.ingress_service_url)?)
     } else {
         let redis: Arc<dyn LeaseStore> = if args.redis_url.trim().is_empty() {
             Arc::new(InMemoryTestLeaseStore::new())
@@ -140,7 +187,7 @@ async fn main() -> Result<()> {
                     }
                 }
             });
-            Arc::new(HttpSchedulerNodeRouter::direct_with_xds(
+            Arc::new(GrpcSchedulerNodeRouter::direct_with_xds(
                 xds.clone(),
                 args.scheduler_node_port,
             )?)
@@ -160,14 +207,14 @@ async fn main() -> Result<()> {
             .with_local_region(args.local_region.clone()),
         )
     };
+
     let engine = Arc::new(RecurringEngine::new(ingress_client).with_store(store));
     match engine.hydrate_from_store().await {
         Ok(n) => info!(loaded_schedules = n, "hydrated recurring schedules from ScyllaDB"),
         Err(err) => warn!(error = %err, "failed to hydrate recurring schedules from ScyllaDB"),
     }
 
-    // Section 5.7 Self-Healing Reconciliation Daemon: checks every 30s for stalled schedules
-    // whose baton may have been lost during a broker/pod outage.
+    // Section 5.7 Self-Healing Reconciliation Daemon (30s).
     let recon_engine = engine.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -180,7 +227,7 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Background Kafka consumer for `jobs.recurring.project` baton passes (when KAFKA_BROKERS is set).
+    // Background Kafka consumer for `jobs.recurring.project` baton passes.
     if !args.kafka_brokers.trim().is_empty() {
         let brokers = args.kafka_brokers.clone();
         let rack = args.local_region.clone();
@@ -220,7 +267,7 @@ async fn main() -> Result<()> {
         });
     }
 
-    // Serve Prometheus metrics on a separate port to isolate scrape traffic from control APIs.
+    // Serve Prometheus `/metrics` on dedicated port.
     let metrics = Arc::new(WorkerMetrics::new()?);
     let metrics_addr = args.metrics_addr;
     tokio::spawn(async move {
@@ -229,19 +276,19 @@ async fn main() -> Result<()> {
         }
     });
 
-    let app = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
-        .route(
-            "/v1/schedules",
-            get(list_schedules_rpc::handle).post(create_schedule_rpc::handle),
-        )
-        .route("/v1/schedules/:id/pause", post(pause_schedule_rpc::handle))
-        .route("/v1/schedules/:id/resume", post(resume_schedule_rpc::handle))
-        .route("/v1/baton", post(handle_baton_rpc::handle))
-        .with_state(engine);
+    // Start pure `tonic` gRPC server + standard gRPC health service on :50053.
+    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<RecurringScheduleServiceServer<RecurringGrpcServer>>()
+        .await;
 
-    let listener = tokio::net::TcpListener::bind(args.listen_addr).await?;
-    info!(addr = %args.listen_addr, "recurring-engine listening");
-    axum::serve(listener, app).await?;
+    info!(addr = %args.listen_addr, "recurring-engine gRPC server listening");
+    tonic::transport::Server::builder()
+        .add_service(health_service)
+        .add_service(RecurringScheduleServiceServer::new(RecurringGrpcServer {
+            engine,
+        }))
+        .serve(args.listen_addr)
+        .await?;
     Ok(())
 }

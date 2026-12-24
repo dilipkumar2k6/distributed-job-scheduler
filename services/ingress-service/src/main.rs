@@ -1,23 +1,21 @@
-//! Ingress Service HTTP binary exposing `/v1/jobs/batchSubmit` and `/v1/jobs/:tenant_id/:job_id/cancel`.
-//!
-//! Automatically wires production backends (ScyllaDB, Redis, Kafka, S3/MinIO) when configured via
-//! environment variables or CLI flags, and falls back to deterministic in-memory stores for local dev.
+//! Ingress Service pure `tonic` gRPC binary exposing `scheduler.v1.JobSchedulerService`
+//! (`BatchSubmitJobs`, `CancelJob`) on `:50050` and Prometheus `/metrics` on `:9095`.
 
 use anyhow::Result;
-use axum::{
-    routing::{get, post},
-    Router,
-};
 use clap::Parser;
 use ingress_service::in_memory_test_claim_check_store::InMemoryTestClaimCheckStore;
 use ingress_service::in_memory_test_scheduler_node_router::InMemoryTestSchedulerNodeRouter;
 use ingress_service::ingress_service::IngressService;
 use ingress_service::payload_offload_store::{ClaimCheckStore, S3ClaimCheckStore};
-use ingress_service::scheduler_node_router::{HttpSchedulerNodeRouter, SchedulerNodeRouter};
-use ingress_service::{batch_submit_jobs_rpc, cancel_job_rpc, internal_batch_submit_jobs_rpc};
+use ingress_service::scheduler_node_router::{GrpcSchedulerNodeRouter, SchedulerNodeRouter};
+use ingress_service::{batch_submit_jobs_rpc, cancel_job_rpc};
 use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
 use kafka_kit::producer::{
     DispatchProducer, DualClusterDispatchProducer, KafkaDispatchProducer,
+};
+use proto_gen::scheduler::v1 as pb;
+use proto_gen::scheduler::v1::job_scheduler_service_server::{
+    JobSchedulerService, JobSchedulerServiceServer,
 };
 use redis_kit::in_memory_test_edge_store::InMemoryTestEdgeStore;
 use redis_kit::in_memory_test_lease_store::InMemoryTestLeaseStore;
@@ -28,6 +26,7 @@ use scylla_kit::{ScyllaShardStore, ShardStore};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use telemetry_kit::{init_tracing, serve_metrics, WorkerMetrics};
+use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 #[derive(Parser, Debug)]
@@ -51,17 +50,55 @@ struct Args {
     kafka_brokers: String,
     #[arg(long, env = "KAFKA_REALTIME_BROKERS", default_value = "")]
     kafka_realtime_brokers: String,
-    /// Optional Envoy Delta-xDS Smart-LB base URL (e.g. `http://127.0.0.1:15001`).
-    /// When set, `ingress-service` sends `StageTaskBatch`/`EvictFromWheel` directly to Envoy with
-    /// `x-virtual-shard-id` and does NOT poll ScyllaDB `shard_leases` itself.
+    /// Optional Envoy Delta-xDS Smart-LB gRPC URL (e.g. `http://envoy-shard-router:15001`).
     #[arg(long, env = "ENVOY_XDS_ROUTER_URL", default_value = "")]
     envoy_xds_router_url: String,
     #[arg(long, env = "SCHEDULER_NODE_PORT", default_value_t = 50051)]
     scheduler_node_port: u16,
-    #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:8080")]
+    #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:50050")]
     listen_addr: SocketAddr,
     #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9095")]
     metrics_addr: SocketAddr,
+}
+
+/// Thin `tonic` gRPC service adapter delegating each RPC to its dedicated module.
+struct IngressGrpcServer {
+    svc: Arc<IngressService>,
+}
+
+#[tonic::async_trait]
+impl JobSchedulerService for IngressGrpcServer {
+    async fn batch_submit_jobs(
+        &self,
+        request: Request<pb::BatchSubmitJobsRequest>,
+    ) -> Result<Response<pb::BatchSubmitJobsResponse>, Status> {
+        batch_submit_jobs_rpc::handle(&self.svc, request).await
+    }
+
+    async fn get_job_status(
+        &self,
+        _request: Request<pb::GetJobStatusRequest>,
+    ) -> Result<Response<pb::GetJobStatusResponse>, Status> {
+        Err(Status::unimplemented(
+            "GetJobStatus is served by the decoupled ops-dashboard read store",
+        ))
+    }
+
+    async fn cancel_job(
+        &self,
+        request: Request<pb::CancelJobRequest>,
+    ) -> Result<Response<pb::CancelJobResponse>, Status> {
+        cancel_job_rpc::handle(&self.svc, request).await
+    }
+
+    async fn replay_dlq_jobs(
+        &self,
+        _request: Request<pb::ReplayDlqJobsRequest>,
+    ) -> Result<Response<pb::ReplayDlqJobsResponse>, Status> {
+        Err(Status::unimplemented(
+            "ReplayDLQJobs is served by ops-dashboard",
+        ))
+    }
 }
 
 #[tokio::main]
@@ -69,8 +106,7 @@ async fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
 
-    // Wire each infrastructure dependency to its production client when configured,
-    // falling back to an in-memory implementation so the binary can run standalone locally.
+    // Wire ScyllaDB, Redis, Kafka, Edge Redis, and S3 Claim-Check (in-memory fallbacks when unset).
     let store: Arc<dyn ShardStore> = if args.scylla_contact_points.trim().is_empty() {
         Arc::new(InMemoryTestShardStore::new())
     } else {
@@ -117,14 +153,12 @@ async fn main() -> Result<()> {
 
     let xds = XdsControlPlane::new();
     let router: Arc<dyn SchedulerNodeRouter> = if !args.envoy_xds_router_url.trim().is_empty() {
-        // Production Envoy Delta-xDS Smart-LB mode: Envoy owns shard-to-pod discovery.
-        Arc::new(HttpSchedulerNodeRouter::via_envoy(
+        Arc::new(GrpcSchedulerNodeRouter::via_envoy(
             &args.envoy_xds_router_url,
         )?)
     } else if args.scylla_contact_points.trim().is_empty() {
         Arc::new(InMemoryTestSchedulerNodeRouter::with_xds(xds.clone()))
     } else {
-        // Direct-xDS fallback when no Envoy sidecar is configured: sync shard_leases internally.
         let xds_sync = xds.clone();
         let store_sync = store.clone();
         let node_port = args.scheduler_node_port;
@@ -141,7 +175,7 @@ async fn main() -> Result<()> {
                 }
             }
         });
-        Arc::new(HttpSchedulerNodeRouter::direct_with_xds(
+        Arc::new(GrpcSchedulerNodeRouter::direct_with_xds(
             xds.clone(),
             args.scheduler_node_port,
         )?)
@@ -161,7 +195,7 @@ async fn main() -> Result<()> {
         .with_local_region(args.local_region),
     );
 
-    // Expose Prometheus metrics on a dedicated port to isolate scraping from API traffic.
+    // Expose Prometheus `/metrics` on dedicated port.
     let metrics = Arc::new(WorkerMetrics::new()?);
     let metrics_addr = args.metrics_addr;
     tokio::spawn(async move {
@@ -170,21 +204,17 @@ async fn main() -> Result<()> {
         }
     });
 
-    let app = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
-        .route("/v1/jobs/batchSubmit", post(batch_submit_jobs_rpc::handle))
-        .route(
-            "/internal/v1/jobs/batchSubmit",
-            post(internal_batch_submit_jobs_rpc::handle),
-        )
-        .route(
-            "/v1/jobs/:tenant_id/:job_id/cancel",
-            post(cancel_job_rpc::handle),
-        )
-        .with_state(svc);
+    // Start pure `tonic` gRPC server + standard gRPC health service on :50050.
+    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<JobSchedulerServiceServer<IngressGrpcServer>>()
+        .await;
 
-    let listener = tokio::net::TcpListener::bind(args.listen_addr).await?;
-    info!(addr = %args.listen_addr, "ingress-service listening");
-    axum::serve(listener, app).await?;
+    info!(addr = %args.listen_addr, "ingress-service gRPC server listening");
+    tonic::transport::Server::builder()
+        .add_service(health_service)
+        .add_service(JobSchedulerServiceServer::new(IngressGrpcServer { svc }))
+        .serve(args.listen_addr)
+        .await?;
     Ok(())
 }

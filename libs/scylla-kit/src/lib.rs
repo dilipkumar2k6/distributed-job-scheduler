@@ -235,6 +235,7 @@ pub struct ScyllaShardStore {
 impl ScyllaShardStore {
     /// Connects a ScyllaDB session to the given regional contact points.
     pub async fn connect(contact_points: &[String]) -> Result<Self> {
+        // Seed the Scylla driver with all regional contact points for topology discovery.
         let mut builder = SessionBuilder::new();
         for cp in contact_points {
             builder = builder.known_node(cp);
@@ -245,6 +246,7 @@ impl ScyllaShardStore {
 
     /// Idempotently creates both keyspaces and all canonical scheduler tables from [`SCHEMA_CQL`].
     pub async fn ensure_schema(&self) -> Result<()> {
+        // Apply keyspace and table DDL statements sequentially so tables see their parent keyspaces.
         for stmt in SCHEMA_CQL {
             self.session.query_unpaged(*stmt, &[]).await?;
         }
@@ -255,6 +257,7 @@ impl ScyllaShardStore {
 #[async_trait]
 impl ShardStore for ScyllaShardStore {
     async fn upsert_scheduled_job(&self, row: ScheduledJobRow) -> Result<()> {
+        // Step 1: Serialize the task envelope and insert into the time-bucketed `scheduled_jobs` table.
         let payload_json = serde_json::to_string(&row.envelope)?;
         self.session
             .query_unpaged(
@@ -299,6 +302,7 @@ impl ShardStore for ScyllaShardStore {
     }
 
     async fn mark_job_cancelled(&self, tenant_id: &str, job_id: &str) -> Result<()> {
+        // Step 1: Resolve primary-key coordinates from `job_lookup` in O(1) without scanning buckets.
         let lookup = self
             .session
             .query_unpaged(
@@ -308,6 +312,7 @@ impl ShardStore for ScyllaShardStore {
             )
             .await?;
 
+        // Step 2: Mark `job_status = 'CANCELLED'` in both `scheduled_jobs` and `job_lookup`.
         if let Some((tb, vsid, sched_time)) =
             lookup.maybe_first_row_typed::<(i32, i32, i64)>()?
         {
@@ -368,6 +373,7 @@ impl ShardStore for ScyllaShardStore {
                     .await?
             }
             None => {
+                // Initial page scan over the half-open time window `[start_ms, end_ms)`.
                 self.session
                     .query_unpaged(
                         "SELECT scheduled_time, job_id, idempotency_key, priority_tier, \
@@ -389,6 +395,7 @@ impl ShardStore for ScyllaShardStore {
             }
         };
 
+        // Deserialize CQL rows into typed `ScheduledJobRow` entries in clustering order.
         let mut rows = Vec::new();
         for r in res.rows_typed::<(i64, String, String, String, String, String, bool, String)>()? {
             let (st, jid, idem, tier_s, mode_s, status, is_rec, payload_json) = r?;
@@ -409,6 +416,7 @@ impl ShardStore for ScyllaShardStore {
             });
         }
 
+        // If the `limit + 1` lookahead row arrived, truncate to `limit` and build the next-page cursor.
         let next_cursor = if rows.len() > limit {
             rows.truncate(limit);
             rows.last().map(|last| FrontierCursor {
@@ -423,6 +431,7 @@ impl ShardStore for ScyllaShardStore {
     }
 
     async fn list_tenants_for_shard(&self, virtual_shard_id: u32) -> Result<Vec<String>> {
+        // Recovery-only scan over `shard_progress` to discover tenants with checkpoints on this shard.
         let res = self
             .session
             .query_unpaged(
@@ -446,6 +455,7 @@ impl ShardStore for ScyllaShardStore {
             }
         }
 
+        // Commit the new shard owner record through the tablet's Raft leader.
         self.session
             .query_unpaged(
                 "INSERT INTO scheduler_strong.shard_leases \
@@ -496,6 +506,7 @@ impl ShardStore for ScyllaShardStore {
     }
 
     async fn list_shard_leases(&self, group_id: Option<&str>) -> Result<Vec<ShardLeaseRecord>> {
+        // Fetch all shard lease records and apply optional client-side `coordinator_group` filtering.
         let res = self
             .session
             .query_unpaged(
@@ -568,6 +579,7 @@ impl ShardStore for ScyllaShardStore {
             }
         }
 
+        // Persist the advanced dispatch watermark through the tablet's Raft leader.
         self.session
             .query_unpaged(
                 "INSERT INTO scheduler_strong.shard_progress \

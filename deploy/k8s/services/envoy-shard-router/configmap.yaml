@@ -1,7 +1,9 @@
-# Purpose: Regional Envoy v3 REST-xDS Shard-Aware Smart Load Balancer config.
-# Subscribes to `scheduler-coordinator:18000` (RDS `/v3/discovery:routes` + CDS `/v3/discovery:clusters`)
-# and routes `POST /v1/stage` & `POST /v1/evict/{job_id}` by `x-virtual-shard-id` header directly
-# to the live owning `scheduler-node` pod (:50051), stamping `x-shard-fencing-token` on upstream calls.
+# Purpose: Regional Envoy v3 gRPC Delta-xDS Shard-Aware Smart Load Balancer config.
+# Subscribes to `scheduler-coordinator:18000` over native HTTP/2 gRPC Delta-xDS
+# (`envoy.service.route.v3.RouteDiscoveryService/DeltaRoutes` + `ClusterDiscoveryService/DeltaClusters`)
+# and routes `InternalStagingService/{StageTaskBatch,EvictFromWheel}` gRPC calls by
+# `x-virtual-shard-id` metadata directly to the live owning `scheduler-node` pod (:50051),
+# stamping `x-shard-fencing-token` metadata on upstream calls.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -18,10 +20,11 @@ data:
       cds_config:
         resource_api_version: V3
         api_config_source:
-          api_type: REST
+          api_type: DELTA_GRPC
           transport_api_version: V3
-          cluster_names: [xds_control_plane]
-          refresh_delay: 1s
+          grpc_services:
+            - envoy_grpc:
+                cluster_name: xds_control_plane
     static_resources:
       listeners:
         - name: shard_router_listener
@@ -33,26 +36,33 @@ data:
                   typed_config:
                     "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                     stat_prefix: shard_router
+                    codec_type: AUTO
                     rds:
                       route_config_name: scheduler_shard_routes
                       config_source:
                         resource_api_version: V3
                         api_config_source:
-                          api_type: REST
+                          api_type: DELTA_GRPC
                           transport_api_version: V3
-                          cluster_names: [xds_control_plane]
-                          refresh_delay: 1s
+                          grpc_services:
+                            - envoy_grpc:
+                                cluster_name: xds_control_plane
                     http_filters:
                       - name: envoy.filters.http.router
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
       clusters:
-        # Control-plane cluster ONLY: Envoy pulls RDS/CDS shard routes from scheduler-coordinator:18000.
+        # Control-plane cluster ONLY: Envoy streams Delta-xDS RDS/CDS over HTTP/2 gRPC from scheduler-coordinator:18000.
         # Hot data-plane job traffic NEVER flows through scheduler-coordinator.
         - name: xds_control_plane
           type: STRICT_DNS
           connect_timeout: 1s
           lb_policy: ROUND_ROBIN
+          typed_extension_protocol_options:
+            envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+              "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+              explicit_http_config:
+                http2_protocol_options: {}
           load_assignment:
             cluster_name: xds_control_plane
             endpoints:

@@ -7,9 +7,9 @@ spec:
   selector:
     app: ingress-service
   ports:
-    - name: http
-      port: 8080
-      targetPort: 8080
+    - name: grpc
+      port: 50050
+      targetPort: 50050
     - name: metrics
       port: 9095
       targetPort: 9095
@@ -65,8 +65,8 @@ spec:
             - name: ENVOY_XDS_ROUTER_URL
               value: "http://envoy-shard-router:15001"
           ports:
-            - containerPort: 8080
-              name: http
+            - containerPort: 50050
+              name: grpc
             - containerPort: 9095
               name: metrics
           resources:
@@ -77,8 +77,7 @@ spec:
               cpu: "1000m"
               memory: "1Gi"
           livenessProbe:
-            httpGet:
-              path: /healthz
-              port: 8080
+            grpc:
+              port: 50050
             initialDelaySeconds: 5
             periodSeconds: 10

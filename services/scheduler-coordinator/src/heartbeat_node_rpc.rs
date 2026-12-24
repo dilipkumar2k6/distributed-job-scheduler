@@ -1,39 +1,59 @@
-//! `POST /v1/nodes/heartbeat` RPC handler.
+//! gRPC `SchedulerCoordinatorService/Heartbeat` RPC handler (`:50052`).
 //!
-//! Processes `500ms` liveness and load heartbeats from `scheduler-node` pods.
-//! Standby replicas reject heartbeats with HTTP `409 Conflict` and include the
-//! current `leader_id` from `etcd` so nodes automatically re-pin to the Primary.
+//! **Invoked by**: `scheduler-node` pods (`coordinator_heartbeat_client::spawn_loop` every
+//! `500ms` to report liveness, owned shards, and CPU/RAM load to the Primary Coordinator).
 
 use crate::coordinator::{HeartbeatRequest, SchedulerCoordinator};
-use axum::{extract::State, http::StatusCode, Json};
 use chrono::Utc;
-use serde_json::{json, Value};
+use proto_gen::scheduler::v1 as pb;
 use std::sync::Arc;
+use tonic::{Request, Response, Status};
 
-/// Handles `POST /v1/nodes/heartbeat`.
+/// Handles `scheduler.v1.SchedulerCoordinatorService/Heartbeat`.
 pub async fn handle(
-    State(coord): State<Arc<SchedulerCoordinator>>,
-    Json(req): Json<HeartbeatRequest>,
-) -> (StatusCode, Json<Value>) {
+    coord: &Arc<SchedulerCoordinator>,
+    request: Request<pb::HeartbeatRequest>,
+) -> Result<Response<pb::HeartbeatResponse>, Status> {
+    let now_ms = Utc::now().timestamp_millis();
+
+    // Standby replicas reject heartbeats and return `leader_id` so nodes re-pin to the Primary.
     if !coord.is_leader() {
-        let leader_id = coord.current_leader_id().await;
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "accepted": false,
-                "is_leader": false,
-                "leader_id": leader_id,
-            })),
-        );
+        let leader_id = coord.current_leader_id().await.unwrap_or_default();
+        return Ok(Response::new(pb::HeartbeatResponse {
+            lease_renewed: false,
+            server_time_ms: now_ms,
+            newly_assigned: Vec::new(),
+            revoked_shard_ids: Vec::new(),
+            leader_id,
+        }));
     }
 
-    let ok = coord.record_heartbeat(req, Utc::now().timestamp_millis());
-    (
-        StatusCode::OK,
-        Json(json!({
-            "accepted": ok,
-            "is_leader": true,
-            "leader_id": coord.config.coordinator_id,
-        })),
-    )
+    let req = request.into_inner();
+    let owned_shards: Vec<u32> = req
+        .active_shards
+        .iter()
+        .filter_map(|s| s.shard_id.parse::<u32>().ok())
+        .collect();
+    let (cpu, ram) = req
+        .load
+        .map(|l| (l.cpu_utilization as f32, l.ram_utilization as f32))
+        .unwrap_or((0.20, 0.25));
+
+    let accepted = coord.record_heartbeat(
+        HeartbeatRequest {
+            node_id: req.node_id,
+            owned_shards,
+            ram_utilization: ram,
+            cpu_utilization: cpu,
+        },
+        now_ms,
+    );
+
+    Ok(Response::new(pb::HeartbeatResponse {
+        lease_renewed: accepted,
+        server_time_ms: now_ms,
+        newly_assigned: Vec::new(),
+        revoked_shard_ids: Vec::new(),
+        leader_id: coord.config.coordinator_id.clone(),
+    }))
 }

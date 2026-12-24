@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package scheduler.v1;
+
+// gRPC inspection & convergence API hosted alongside Envoy Delta-xDS on `scheduler-coordinator:18000`.
+service XdsInspectionService {
+  rpc GetSnapshot(GetXdsSnapshotRequest) returns (GetXdsSnapshotResponse);
+  rpc RecordAck(RecordXdsAckRequest) returns (RecordXdsAckResponse);
+}
+
+message GetXdsSnapshotRequest {}
+
+message ShardRouteProto {
+  uint32 virtual_shard_id = 1;
+  string owner_node_id = 2;
+  string owner_endpoint = 3;
+  uint64 fencing_token = 4;
+}
+
+message GetXdsSnapshotResponse {
+  uint64 version = 1;
+  repeated ShardRouteProto routes = 2;
+}
+
+message RecordXdsAckRequest {
+  string envoy_id = 1;
+  uint64 version = 2;
+  string nack_reason = 3; // Empty = ACK; non-empty = NACK
+}
+
+message RecordXdsAckResponse {
+  string status = 1;
+  uint64 version = 2;
+  uint64 rollback_version = 3;
+}

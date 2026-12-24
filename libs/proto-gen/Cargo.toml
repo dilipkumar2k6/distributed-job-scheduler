@@ -1,0 +1,13 @@
+[package]
+name = "proto-gen"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+common-types = { workspace = true }
+prost = { workspace = true }
+prost-types = { workspace = true }
+tonic = { workspace = true }
+
+[build-dependencies]
+tonic-build = { workspace = true }

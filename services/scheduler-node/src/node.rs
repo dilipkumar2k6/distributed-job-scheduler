@@ -42,6 +42,7 @@ impl SchedulerNode {
         page_limit: usize,
         max_per_tenant_per_tick: usize,
     ) -> Self {
+        // Wire shared ShardTable and HierarchicalTimingWheel into Dispatcher, Feeder 1, and Feeder 2.
         let node_id = node_id.into();
         let shard_table = Arc::new(ShardTable::new(node_id.clone(), watchdog_timeout));
         let wheel = Arc::new(HierarchicalTimingWheel::new());
@@ -153,9 +154,11 @@ impl SchedulerNode {
         now_ms: i64,
         horizon_ms: i64,
     ) -> Result<usize> {
+        // Fetch authoritative shard leases from ScyllaDB and refresh the 1,500ms monotonic watchdog.
         let leases = self.store.list_shard_leases(None).await?;
         self.shard_table.record_heartbeat_ack();
 
+        // Collect all ACTIVE shard leases currently assigned to this node.
         let mut desired: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
         for lease in leases {
             if lease.owner_node_id == self.node_id && lease.lease_state == "ACTIVE" {
@@ -194,6 +197,8 @@ impl SchedulerNode {
         now_ms: i64,
         lookahead_ms: i64,
     ) -> Result<usize> {
+        // Scan each active shard's tenants over `[now_ms, now_ms + lookahead_ms]` to pull
+        // upcoming Band 4 jobs from ScyllaDB into the local timing wheel.
         let mut total_staged = 0usize;
         let end_ms = now_ms + lookahead_ms;
         for owned in self.shard_table.active_shards() {

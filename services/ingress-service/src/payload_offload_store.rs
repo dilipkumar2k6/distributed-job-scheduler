@@ -48,6 +48,7 @@ impl S3ClaimCheckStore {
 #[async_trait]
 impl ClaimCheckStore for S3ClaimCheckStore {
     async fn put_payload(&self, tenant_id: &str, job_id: &str, payload: &[u8]) -> Result<String> {
+        // PUT raw payload bytes to the deterministic tenant/job object URL.
         let url = self.object_url(tenant_id, job_id);
         let resp = self
             .client
@@ -56,6 +57,7 @@ impl ClaimCheckStore for S3ClaimCheckStore {
             .body(payload.to_vec())
             .send()
             .await?;
+        // Fail on non-2xx storage responses; otherwise return canonical s3:// claim-check URI.
         if !resp.status().is_success() {
             return Err(anyhow!(
                 "S3ClaimCheckStore PUT {} failed with HTTP {}",
@@ -73,6 +75,7 @@ impl ClaimCheckStore for S3ClaimCheckStore {
             .ok_or_else(|| anyhow!("invalid claim-check URI: {uri}"))?;
         let url = format!("{}/{}", self.endpoint, stripped);
         let resp = self.client.get(&url).send().await?;
+        // Treat 404 as absent (Ok(None)), error on other non-2xx statuses, and return payload bytes.
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }

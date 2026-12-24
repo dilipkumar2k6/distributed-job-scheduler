@@ -1,5 +1,5 @@
 CLUSTER_NAME ?= scheduler-sovereign-5region
-SERVICES := dispatch-worker deferred-forwarder scheduler-coordinator scheduler-node ingress-service recurring-engine control-plane
+SERVICES := dispatch-worker deferred-forwarder scheduler-coordinator scheduler-node ingress-service recurring-engine ops-dashboard
 REGIONS := local-region-us-east local-region-us-central local-region-us-west local-region-eu-west local-region-eu-east
 
 .PHONY: test test-docker build-images k8s-up deploy-all e2e-live k8s-down

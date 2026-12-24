@@ -78,6 +78,7 @@ impl LeaseStore for InMemoryTestLeaseStore {
         let ckey = cancelled_key(tenant_id, job_id);
         let lkey = lease_key(tenant_id, job_id);
         let fkey = fence_key(tenant_id, job_id);
+        // Step 1: Pre-flight barriers — short-circuit cancelled or already-terminal jobs.
         if st.cancelled.contains(&ckey) {
             return Ok(PreflightOutcome::SkipCancelled);
         }
@@ -86,11 +87,13 @@ impl LeaseStore for InMemoryTestLeaseStore {
         {
             return Ok(PreflightOutcome::SkipDuplicate);
         }
+        // Step 2: Reject with contention if another worker still holds an unexpired lease.
         if let Some((_, exp)) = st.leases.get(&lkey) {
             if *exp > now {
                 return Ok(PreflightOutcome::LeaseContention);
             }
         }
+        // Step 3: Mint a strictly monotonic fencing token and record the lease owner + TTL.
         let next_token = {
             let entry = st.fences.entry(fkey).or_insert(0);
             *entry += 1;
@@ -114,6 +117,7 @@ impl LeaseStore for InMemoryTestLeaseStore {
     ) -> Result<bool> {
         let mut st = self.state.lock();
         let now = Instant::now();
+        // CAS check: renew TTL only if this worker+token still owns an unexpired lease.
         let expected = format!("{worker_id}:{fencing_token}");
         let lkey = lease_key(tenant_id, job_id);
         if let Some((owner, exp)) = st.leases.get_mut(&lkey) {
@@ -137,6 +141,7 @@ impl LeaseStore for InMemoryTestLeaseStore {
     ) -> Result<FinalizeOutcome> {
         let mut st = self.state.lock();
         let now = Instant::now();
+        // Step 1: Verify active lease ownership (zombie worker fencing defense).
         let expected = format!("{worker_id}:{fencing_token}");
         let lkey = lease_key(tenant_id, job_id);
         let valid = st
@@ -147,6 +152,7 @@ impl LeaseStore for InMemoryTestLeaseStore {
         if !valid {
             return Ok(FinalizeOutcome::FencingRejected);
         }
+        // Step 2: Release the lease and persist both idempotency and per-job terminal barriers.
         st.leases.remove(&lkey);
         let val = format!("{terminal_status}:{fencing_token}");
         st.terminal
@@ -164,6 +170,7 @@ impl LeaseStore for InMemoryTestLeaseStore {
         fencing_token: u64,
     ) -> Result<bool> {
         let mut st = self.state.lock();
+        // CAS release: delete the lease only if owned by this exact worker+token.
         let expected = format!("{worker_id}:{fencing_token}");
         let lkey = lease_key(tenant_id, job_id);
         if st.leases.get(&lkey).map(|(o, _)| o == &expected).unwrap_or(false) {
@@ -181,6 +188,7 @@ impl LeaseStore for InMemoryTestLeaseStore {
     ) -> Result<RecoveryPrefilterStatus> {
         let st = self.state.lock();
         let now = Instant::now();
+        // Evaluate recovery precedence: Cancelled > Terminal > ActiveLease > Clear.
         if st.cancelled.contains(&cancelled_key(tenant_id, job_id)) {
             return Ok(RecoveryPrefilterStatus::Cancelled);
         }

@@ -2,31 +2,32 @@
 //!
 //! Boots a data-plane Scheduler Node running the 10ms timing-wheel tick loop,
 //! 500ms monotonic watchdog + ScyllaDB Paxos LWT watermark checkpointing,
-//! Coordinator registration/heartbeat loop, HTTP/JSON staging & eviction API
-//! (`:50051`), and Prometheus `/metrics` (`:9093`).
+//! gRPC Coordinator registration/heartbeat loop, pure `tonic` gRPC staging & eviction
+//! server (`:50051`), and Prometheus `/metrics` (`:9093`).
 
 use anyhow::Result;
-use axum::{
-    routing::{get, post},
-    Router,
-};
 use chrono::Utc;
 use clap::Parser;
 use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
 use kafka_kit::producer::{
     DispatchProducer, DualClusterDispatchProducer, KafkaDispatchProducer,
 };
+use proto_gen::scheduler::v1 as pb;
+use proto_gen::scheduler::v1::internal_staging_service_server::{
+    InternalStagingService, InternalStagingServiceServer,
+};
 use redis_kit::in_memory_test_lease_store::InMemoryTestLeaseStore;
 use redis_kit::{LeaseStore, RedisLeaseStore};
 use scheduler_node::coordinator_heartbeat_client::{self, CoordinatorHeartbeatConfig};
 use scheduler_node::node::SchedulerNode;
-use scheduler_node::{evict_from_wheel_rpc, stage_task_batch_rpc};
+use scheduler_node::{evict_from_wheel_rpc, prepare_handoff_rpc, stage_task_batch_rpc};
 use scylla_kit::in_memory_test_shard_store::InMemoryTestShardStore;
 use scylla_kit::{ScyllaShardStore, ShardStore};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use telemetry_kit::{init_tracing, serve_metrics, WorkerMetrics};
+use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 /// CLI and environment configuration for a Scheduler Node pod.
@@ -45,7 +46,7 @@ struct Args {
     kafka_brokers: String,
     #[arg(long, env = "KAFKA_REALTIME_BROKERS", default_value = "")]
     kafka_realtime_brokers: String,
-    /// Coordinator Service URL (`http://scheduler-coordinator:50052`) for registration & 500ms heartbeats.
+    /// Coordinator gRPC Service URL (`http://scheduler-coordinator:50052`) for registration & 500ms heartbeats.
     #[arg(long, env = "COORDINATOR_URL", default_value = "")]
     coordinator_url: String,
     /// Headless Service DNS suffix used when redirected to a specific leader pod (`<leader_id>.<domain>:50052`).
@@ -63,13 +64,41 @@ struct Args {
     metrics_addr: SocketAddr,
 }
 
+/// Thin `tonic` gRPC service adapter delegating each RPC to its dedicated module.
+struct StagingGrpcServer {
+    node: Arc<SchedulerNode>,
+}
+
+#[tonic::async_trait]
+impl InternalStagingService for StagingGrpcServer {
+    async fn stage_task_batch(
+        &self,
+        request: Request<pb::StageTaskBatchRequest>,
+    ) -> Result<Response<pb::StageTaskBatchResponse>, Status> {
+        stage_task_batch_rpc::handle(&self.node, request).await
+    }
+
+    async fn prepare_handoff(
+        &self,
+        request: Request<pb::PrepareHandoffRequest>,
+    ) -> Result<Response<pb::PrepareHandoffResponse>, Status> {
+        prepare_handoff_rpc::handle(&self.node, request).await
+    }
+
+    async fn evict_from_wheel(
+        &self,
+        request: Request<pb::EvictFromWheelRequest>,
+    ) -> Result<Response<pb::EvictFromWheelResponse>, Status> {
+        evict_from_wheel_rpc::handle(&self.node, request).await
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
 
-    // Fall back to in-memory stores/producers when cluster endpoints are unset
-    // so local development and smoke runs work without external dependencies.
+    // Wire ScyllaDB, Redis, and Kafka dependencies (in-memory fallbacks when unset for local dev).
     let store: Arc<dyn ShardStore> = if args.scylla_contact_points.trim().is_empty() {
         Arc::new(InMemoryTestShardStore::new())
     } else {
@@ -126,8 +155,6 @@ async fn main() -> Result<()> {
                 warn!(error = %err, "wheel tick dispatch error");
             }
             if ticks % 50 == 0 {
-                // Sync authoritative shard leases from ScyllaDB `scheduler_strong.shard_leases`
-                // (refreshes the 1,500ms watchdog and auto-rehydrates newly assigned shards).
                 if let Err(err) = bg.sync_owned_shards_from_store(now, 1_800_000).await {
                     warn!(error = %err, "shard lease sync error");
                 }
@@ -136,7 +163,6 @@ async fn main() -> Result<()> {
                     warn!(error = %err, "watermark flush error");
                 }
             }
-            // Every 5s (500 ticks): run Band 4 steady-state Frontier Loader sweep (30m lookahead).
             if ticks % 500 == 0 {
                 if let Err(err) = bg.run_band4_frontier_sweep(now, 1_800_000).await {
                     warn!(error = %err, "band 4 frontier sweep error");
@@ -145,7 +171,7 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Background Coordinator leader discovery, registration & 500ms heartbeat loop.
+    // Background gRPC Coordinator leader discovery, registration & 500ms heartbeat loop.
     coordinator_heartbeat_client::spawn_loop(
         node.clone(),
         CoordinatorHeartbeatConfig {
@@ -156,7 +182,7 @@ async fn main() -> Result<()> {
         },
     );
 
-    // Prometheus /metrics server
+    // Expose Prometheus `/metrics` on dedicated port.
     let metrics = Arc::new(WorkerMetrics::new()?);
     let metrics_addr = args.metrics_addr;
     tokio::spawn(async move {
@@ -165,15 +191,17 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Staging & Control HTTP/JSON API on :50051
-    let app = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
-        .route("/v1/stage", post(stage_task_batch_rpc::handle))
-        .route("/v1/evict/:job_id", post(evict_from_wheel_rpc::handle))
-        .with_state(node);
+    // Start pure `tonic` gRPC server + standard gRPC health service on :50051.
+    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<InternalStagingServiceServer<StagingGrpcServer>>()
+        .await;
 
-    let listener = tokio::net::TcpListener::bind(args.stage_addr).await?;
-    info!(addr = %args.stage_addr, "scheduler-node staging server listening");
-    axum::serve(listener, app).await?;
+    info!(addr = %args.stage_addr, "scheduler-node gRPC staging server listening");
+    tonic::transport::Server::builder()
+        .add_service(health_service)
+        .add_service(InternalStagingServiceServer::new(StagingGrpcServer { node }))
+        .serve(args.stage_addr)
+        .await?;
     Ok(())
 }

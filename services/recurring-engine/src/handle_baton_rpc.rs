@@ -1,27 +1,33 @@
-//! `POST /v1/baton` RPC handler.
+//! gRPC `RecurringScheduleService/HandleBaton` RPC handler (`:50053`).
 //!
-//! Receives a recurring baton pass (after a child job finishes) and projects the next
-//! deterministic UUIDv5 occurrence according to the schedule's overlap/misfire policy.
+//! **Invoked by**: `dispatch-worker` (or gRPC baton relays / integration tests) after a
+//! recurring child job finishes; note that the primary async production path consumes
+//! batons from Kafka topic `jobs.recurring.project`.
 
-use crate::engine::{RecurringBaton, RecurringEngine};
-use axum::{extract::State, http::StatusCode, Json};
+use crate::proto_conv::submit_result_to_proto;
+use crate::recurring_engine::{RecurringBaton, RecurringEngine};
 use chrono::Utc;
-use serde_json::{json, Value};
+use proto_gen::scheduler::v1 as pb;
 use std::sync::Arc;
+use tonic::{Request, Response, Status};
 
-/// Handles `POST /v1/baton`.
+/// Handles `scheduler.v1.RecurringScheduleService/HandleBaton`.
 pub async fn handle(
-    State(engine): State<Arc<RecurringEngine>>,
-    Json(baton): Json<RecurringBaton>,
-) -> (StatusCode, Json<Value>) {
+    engine: &Arc<RecurringEngine>,
+    request: Request<pb::HandleBatonRequest>,
+) -> Result<Response<pb::HandleBatonResponse>, Status> {
+    let req = request.into_inner();
+    let baton = RecurringBaton {
+        schedule_id: req.schedule_id,
+        fired_epoch_ms: req.fired_epoch_ms,
+    };
     match engine
         .handle_baton(baton, Utc::now().timestamp_millis())
         .await
     {
-        Ok(res) => (StatusCode::OK, Json(json!({ "projected": res }))),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        ),
+        Ok(res) => Ok(Response::new(pb::HandleBatonResponse {
+            projected: res.into_iter().map(submit_result_to_proto).collect(),
+        })),
+        Err(err) => Err(Status::invalid_argument(err.to_string())),
     }
 }

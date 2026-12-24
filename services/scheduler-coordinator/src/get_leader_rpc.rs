@@ -1,19 +1,22 @@
-//! `GET /v1/leader` RPC handler.
+//! gRPC `SchedulerCoordinatorService/GetLeader` RPC handler (`:50052`).
 //!
-//! Exposes the replica's local leadership state and the current 3-AZ `etcd` Raft
-//! elected leader ID for operator diagnostics and leader discovery.
+//! **Invoked by**: SREs, operational diagnostics, and cluster tooling checking which
+//! replica holds the 3-AZ `etcd` Raft leader lease.
 
 use crate::coordinator::SchedulerCoordinator;
-use axum::{extract::State, Json};
-use serde_json::{json, Value};
+use proto_gen::scheduler::v1 as pb;
 use std::sync::Arc;
+use tonic::{Request, Response, Status};
 
-/// Returns `{ "is_leader", "coordinator_id", "leader_id" }`.
-pub async fn handle(State(coord): State<Arc<SchedulerCoordinator>>) -> Json<Value> {
-    let leader_id = coord.current_leader_id().await;
-    Json(json!({
-        "is_leader": coord.is_leader(),
-        "coordinator_id": coord.config.coordinator_id,
-        "leader_id": leader_id,
+/// Handles `scheduler.v1.SchedulerCoordinatorService/GetLeader`.
+pub async fn handle(
+    coord: &Arc<SchedulerCoordinator>,
+    _request: Request<pb::GetLeaderRequest>,
+) -> Result<Response<pb::GetLeaderResponse>, Status> {
+    let leader_id = coord.current_leader_id().await.unwrap_or_default();
+    Ok(Response::new(pb::GetLeaderResponse {
+        is_leader: coord.is_leader(),
+        coordinator_id: coord.config.coordinator_id.clone(),
+        leader_id,
     }))
 }

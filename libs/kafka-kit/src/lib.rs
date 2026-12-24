@@ -30,6 +30,7 @@ pub fn build_consumer_config(
         .set("partition.assignment.strategy", "cooperative-sticky")
         // Cap per-fetch payload size to bound worker heap usage under bursty traffic.
         .set("fetch.max.bytes", profile.fetch_max_bytes.to_string())
+        // Align consumer group liveness and poll-interval timeouts with the tier profile.
         .set(
             "max.poll.interval.ms",
             profile.max_poll_interval_ms.to_string(),

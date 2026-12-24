@@ -99,6 +99,7 @@ impl IngressService {
 
     /// Deterministic virtual shard mapping: `SHA256(tenant_id:job_id) % total_shards`.
     pub fn compute_virtual_shard(&self, tenant_id: &str, job_id: &str) -> u32 {
+        // Hash 'tenant_id:job_id' with SHA-256 and take the first 4 big-endian bytes modulo total_shards.
         let mut hasher = Sha256::new();
         hasher.update(tenant_id.as_bytes());
         hasher.update(b":");
@@ -115,11 +116,13 @@ impl IngressService {
         tenant_id: &str,
         requested: PriorityTier,
     ) -> (PriorityTier, bool) {
+        // Look up the tenant's maximum allowed priority tier (defaulting to Tier0).
         let max_allowed = self
             .tenant_policies
             .get(tenant_id)
             .map(|p| p.max_allowed_tier)
             .unwrap_or(PriorityTier::Tier0);
+        // Map tiers to numeric ranks (lower rank = higher priority) and clamp if requested exceeds ceiling.
         let rank = |t: PriorityTier| match t {
             PriorityTier::Tier0 => 0u8,
             PriorityTier::Tier1 => 1u8,

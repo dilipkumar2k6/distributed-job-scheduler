@@ -1,0 +1,29 @@
+[package]
+name = "ops-dashboard"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+common-types = { workspace = true }
+kafka-kit = { workspace = true }
+rdkafka = { workspace = true }
+redis-kit = { workspace = true }
+scylla-kit = { workspace = true }
+telemetry-kit = { workspace = true }
+scheduler-coordinator = { path = "../scheduler-coordinator" }
+scheduler-node = { path = "../scheduler-node" }
+ingress-service = { path = "../ingress-service" }
+recurring-engine = { path = "../recurring-engine" }
+tokio = { workspace = true }
+axum = { workspace = true }
+dashmap = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+deferred-forwarder = { path = "../deferred-forwarder" }

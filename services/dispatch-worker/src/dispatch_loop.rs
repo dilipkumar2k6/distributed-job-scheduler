@@ -46,6 +46,7 @@ impl ClientContext for DispatchConsumerContext {}
 
 impl ConsumerContext for DispatchConsumerContext {
     fn pre_rebalance(&self, rebalance: &Rebalance<'_>) {
+        // Forward revoked partitions to the Tokio event loop for pause and sync offset commit.
         if let Rebalance::Revoke(tpl) = rebalance {
             let parts = tpl
                 .elements()
@@ -57,6 +58,7 @@ impl ConsumerContext for DispatchConsumerContext {
     }
 
     fn post_rebalance(&self, rebalance: &Rebalance<'_>) {
+        // Forward newly assigned partitions to initialize offset tracking and flow control.
         if let Rebalance::Assign(tpl) = rebalance {
             let parts = tpl
                 .elements()
@@ -92,6 +94,7 @@ pub async fn run_dispatch_loop(
     metrics: Arc<WorkerMetrics>,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    // Resolve tier-specific defaults, dispatch topic, and consumer group ID.
     let profile = tier.defaults();
     let topic = tier.dispatch_topic();
     let group_id = tier.consumer_group();
@@ -111,6 +114,7 @@ pub async fn run_dispatch_loop(
     consumer.subscribe(&[&topic])?;
     info!(%topic, %group_id, "subscribed to dispatch topic");
 
+    // Initialize contiguous offset tracker, flow-control hysteresis, completion channel, and timers.
     let mut offset_tracker = PartitionOffsetTracker::new(profile.max_offset_skew);
     let mut flow_control = FlowControlController::new(profile.max_inflight_per_worker);
     let mut assigned_partitions: Vec<TopicPartition> = Vec::new();
@@ -133,6 +137,7 @@ pub async fn run_dispatch_loop(
                 info!(%tier, drain_ms = profile.sigterm_drain_grace_ms, "SIGTERM received; pausing all partitions and draining in-flight tasks");
                 // Stop fetching new records immediately while letting active tasks finish.
                 pause_partitions(&consumer, &assigned_partitions);
+                // Drain in-flight tasks up to the grace deadline while recording completed offsets.
                 let deadline = tokio::time::Instant::now() + Duration::from_millis(profile.sigterm_drain_grace_ms);
                 while semaphores.global_inflight() > 0 && tokio::time::Instant::now() < deadline {
                     tokio::select! {
@@ -152,6 +157,7 @@ pub async fn run_dispatch_loop(
             Some(rebal) = rebalance_rx.recv() => {
                 match rebal {
                     RebalanceEvent::Assigned(parts) => {
+                        // Register newly assigned partitions in the offset tracker and flow controller.
                         info!(count = parts.len(), "partitions assigned");
                         for tp in &parts {
                             offset_tracker.on_assigned(tp.clone());
@@ -215,6 +221,7 @@ pub async fn run_dispatch_loop(
                 if !delta.to_resume.is_empty() {
                     resume_partitions(&consumer, &delta.to_resume);
                 }
+                // Export per-reason paused partition gauges to Prometheus.
                 for reason in [
                     PauseReason::GlobalHighWatermark,
                     PauseReason::DedicatedTenantSaturated,
@@ -234,6 +241,7 @@ pub async fn run_dispatch_loop(
 
             // 6. Upstream Kafka record arrival (non-blocking via rdkafka StreamConsumer)
             Some(msg_res) = stream.next() => {
+                // Unwrap incoming Kafka record and register it as in-flight before processing.
                 let msg = match msg_res {
                     Ok(m) => m,
                     Err(e) => {
@@ -256,6 +264,7 @@ pub async fn run_dispatch_loop(
                     }
                 };
 
+                // Extract routing/defer headers, deserialize envelope, and resolve partition class.
                 let (part_hint, defer_count) = extract_headers(&msg);
                 let env: TaskExecutionEnvelope = match serde_json::from_slice(raw_bytes) {
                     Ok(e) => e,
@@ -345,6 +354,7 @@ pub async fn run_dispatch_loop(
 
 /// Extracts optional `x-partition-class` hint and `x-defer-count` hop counter from Kafka headers.
 fn extract_headers<M: Message>(msg: &M) -> (Option<String>, u32) {
+    // Scan UTF-8 Kafka headers for partition class hint and accumulated defer count.
     let mut part_class = None;
     let mut defer_count = 0u32;
     if let Some(hdrs) = msg.headers() {
@@ -395,6 +405,7 @@ fn commit_contiguous_offsets(
     tracker: &mut PartitionOffsetTracker,
     mode: CommitMode,
 ) {
+    // Gather only contiguous completed offsets per partition to avoid skipping in-flight gaps.
     let committable = tracker.collect_committable();
     if committable.is_empty() {
         return;
@@ -403,6 +414,7 @@ fn commit_contiguous_offsets(
     for (tp, offset) in &committable {
         let _ = tpl.add_partition_offset(&tp.topic, tp.partition, Offset::Offset(*offset));
     }
+    // Commit offsets to Kafka and advance tracker state only on broker acknowledgment.
     match consumer.commit(&tpl, mode) {
         Ok(()) => tracker.mark_all_committed(&committable),
         Err(e) => warn!(error = %e, "kafka contiguous offset commit failed"),

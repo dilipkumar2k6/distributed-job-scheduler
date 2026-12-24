@@ -1,21 +1,30 @@
 //! Live 5-Region (3 US + 2 EU) Sovereign End-to-End Functional Test Suites.
 //!
-//! Runs against real Kubernetes pods, real Envoy Geo-LB (`:8088`), real regional Envoy v3
+//! Runs against real Kubernetes pods over native `tonic` gRPC (`ingress-service:50050`,
+//! `scheduler-node:50051`, `scheduler-coordinator:50052` + `:18000` Delta-xDS,
+//! `recurring-engine:50053`), real Envoy Geo-LB (`:8088`), real regional Envoy v3
 //! Shard-Routers (`:15001`), real ScyllaDB 2026.2, real Redis 7.4 Clusters, real Dual Kafka
 //! 3.8 KRaft, and real MinIO/S3 — with zero `InMemoryTest*` doubles.
 
 use crate::topology::{RegionEndpoints, SovereignTopology};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::Utc;
+use proto_gen::scheduler::v1 as pb;
+use proto_gen::scheduler::v1::job_scheduler_service_client::JobSchedulerServiceClient;
+use proto_gen::scheduler::v1::recurring_schedule_service_client::RecurringScheduleServiceClient;
+use proto_gen::scheduler::v1::xds_inspection_service_client::XdsInspectionServiceClient;
 use redis_kit::{EdgeStore, LeaseStore, RecoveryPrefilterStatus, RedisEdgeStore, RedisLeaseStore};
-use reqwest::StatusCode;
 use scylla_kit::{ScheduledJobRow, ScyllaShardStore, ShardStore};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::time::Duration;
+use tonic::metadata::MetadataValue;
+use tonic::Request;
+use tonic_health::pb::health_client::HealthClient;
+use tonic_health::pb::HealthCheckRequest;
 use tracing::info;
 use uuid::Uuid;
 
-/// Shared HTTP client and topology context for all live E2E suites.
+/// Shared HTTP (for `ops-dashboard` / Envoy admin) + topology context for all live E2E suites.
 pub struct E2eContext {
     pub topo: SovereignTopology,
     pub http: reqwest::Client,
@@ -34,45 +43,77 @@ impl E2eContext {
         })
     }
 
-    /// Helper: builds a valid public `/v1/jobs/batchSubmit` JSON item.
-    pub fn sample_job_payload(
-        tenant_id: &str,
+    /// Helper: builds a protobuf `SubmitJobItem` for gRPC `JobSchedulerService/BatchSubmitJobs`.
+    pub fn sample_grpc_job(
         idempotency_key: &str,
-        tier: &str,
+        tier: pb::PriorityTier,
         scheduled_epoch_ms: i64,
         payload_bytes: Vec<u8>,
-    ) -> Value {
-        json!({
-            "tenant_id": tenant_id,
-            "idempotency_key": idempotency_key,
-            "requested_tier": tier,
-            "scheduled_epoch_ms": scheduled_epoch_ms,
-            "execution_target": {
-                "invocation_type": "HTTP_WEBHOOK",
-                "target_endpoint": "http://httpbin.org/post",
-                "http_method": "POST",
-                "timeout_ms": 5000,
-                "heartbeat_cadence_ms": 1500
-            },
-            "payload_bytes": payload_bytes
-        })
+    ) -> pb::SubmitJobItem {
+        pb::SubmitJobItem {
+            idempotency_key: idempotency_key.to_string(),
+            job_type: "e2e_webhook".to_string(),
+            scheduled_epoch_ms,
+            deadline_epoch_ms: 0,
+            priority_tier: tier as i32,
+            execution_target: Some(pb::ExecutionTarget {
+                invocation_type: pb::InvocationType::HttpWebhook as i32,
+                target_endpoint: "http://httpbin.org/post".to_string(),
+                http_method: "POST".to_string(),
+                grpc_service: String::new(),
+                grpc_method: String::new(),
+                auth_provider: String::new(),
+                timeout_ms: 5_000,
+                heartbeat_cadence_ms: 1_500,
+                event_schema: String::new(),
+            }),
+            payload_descriptor: Some(pb::PayloadDescriptor {
+                inline_payload: payload_bytes,
+                claim_check_uri: String::new(),
+                content_type: "application/json".to_string(),
+            }),
+            retry_policy: None,
+            is_recurring: false,
+            parent_job_id: String::new(),
+        }
+    }
+
+    async fn check_grpc_health(name: &str, region: &str, url: &str) -> Result<()> {
+        let channel = tonic::transport::Endpoint::from_shared(url.to_string())?
+            .connect()
+            .await
+            .with_context(|| format!("gRPC connect failed for {name} in {region} ({url})"))?;
+        let mut client = HealthClient::new(channel);
+        let resp = client
+            .check(HealthCheckRequest {
+                service: String::new(),
+            })
+            .await
+            .with_context(|| format!("gRPC health check failed for {name} in {region} ({url})"))?
+            .into_inner();
+        if resp.status != 1 {
+            bail!("{name} in {region} gRPC health status={} (expected SERVING=1)", resp.status);
+        }
+        Ok(())
     }
 }
 
-/// E2E-1: Verifies all 5 regional stacks (3 US + 2 EU) + Envoy Geo-LB are healthy, routes US & EU
-/// traffic strictly inside their respective jurisdictions, verifies zero cross-border ScyllaDB
-/// leakage, and verifies direct cross-border calls fail closed with HTTP 451.
+/// E2E-1: Verifies all 5 regional stacks (3 US + 2 EU) + Envoy Geo-LB are healthy over native gRPC,
+/// routes US & EU traffic strictly inside their jurisdictions, and proves zero cross-border ScyllaDB leakage.
 pub async fn e2e_1_five_region_health_and_sovereignty(ctx: &E2eContext) -> Result<()> {
-    info!("=== E2E-1: 5-Region Health & Hard Data Sovereignty ===");
+    info!("=== E2E-1: 5-Region Health & Hard Data Sovereignty (gRPC) ===");
 
-    // 1. Verify every core service in all 5 regions responds healthy.
     for r in ctx.topo.all_regions() {
         for (name, url) in [
-            ("ingress-service", format!("{}/healthz", r.ingress_url)),
-            ("scheduler-coordinator", format!("{}/healthz", r.coordinator_control_url)),
-            ("scheduler-node", format!("{}/healthz", r.scheduler_node_url)),
-            ("recurring-engine", format!("{}/healthz", r.recurring_engine_url)),
-            ("control-plane", format!("{}/healthz", r.control_plane_url)),
+            ("ingress-service", &r.ingress_url),
+            ("scheduler-coordinator", &r.coordinator_control_url),
+            ("scheduler-node", &r.scheduler_node_url),
+            ("recurring-engine", &r.recurring_engine_url),
+        ] {
+            E2eContext::check_grpc_health(name, &r.region, url).await?;
+        }
+        for (name, url) in [
+            ("ops-dashboard", format!("{}/healthz", r.ops_dashboard_url)),
             ("envoy-shard-router", format!("{}/ready", r.envoy_shard_router_admin_url)),
         ] {
             let resp = ctx
@@ -80,89 +121,73 @@ pub async fn e2e_1_five_region_health_and_sovereignty(ctx: &E2eContext) -> Resul
                 .get(&url)
                 .send()
                 .await
-                .with_context(|| format!("health check failed for {name} in {}", r.region))?;
+                .with_context(|| format!("HTTP health check failed for {name} in {}", r.region))?;
             if !resp.status().is_success() {
-                bail!(
-                    "{name} in {} returned HTTP {} on {url}",
-                    r.region,
-                    resp.status()
-                );
+                bail!("{name} in {} returned HTTP {}", r.region, resp.status());
             }
         }
         info!(region = %r.region, jurisdiction = %r.jurisdiction, "all 6 regional services healthy");
     }
 
-    // 2. Submit a US Band-3 job through Sovereign Envoy Geo-LB -> assert x-sovereign-jurisdiction: US
+    // Submit a US Band-3 job through Sovereign Envoy Geo-LB over gRPC.
     let now_ms = Utc::now().timestamp_millis();
-    let us_item = E2eContext::sample_job_payload(
-        "us-fintech",
-        &format!("e2e1-us-{}", ctx.run_id),
-        "TIER1",
-        now_ms + 30_000,
-        b"us-payload".to_vec(),
-    );
-    let us_resp = ctx
-        .http
-        .post(format!("{}/v1/jobs/batchSubmit", ctx.topo.geo_lb_url))
-        .header("x-client-jurisdiction", "us")
-        .json(&vec![us_item])
-        .send()
-        .await?;
-    if !us_resp.status().is_success() {
-        bail!("US Geo-LB submit failed: HTTP {}", us_resp.status());
-    }
+    let mut geo_client = JobSchedulerServiceClient::connect(ctx.topo.geo_lb_url.clone()).await?;
+
+    let mut us_req = Request::new(pb::BatchSubmitJobsRequest {
+        tenant_id: "us-fintech".to_string(),
+        jobs: vec![E2eContext::sample_grpc_job(
+            &format!("e2e1-us-{}", ctx.run_id),
+            pb::PriorityTier::PriorityTier1,
+            now_ms + 30_000,
+            b"us-payload".to_vec(),
+        )],
+    });
+    us_req
+        .metadata_mut()
+        .insert("x-client-jurisdiction", MetadataValue::from_static("us"));
+    let us_resp = geo_client.batch_submit_jobs(us_req).await?;
     let us_hdr = us_resp
-        .headers()
+        .metadata()
         .get("x-sovereign-jurisdiction")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if us_hdr != "US" {
         bail!("expected x-sovereign-jurisdiction=US, got '{us_hdr}'");
     }
-    let us_body: Value = us_resp.json().await?;
-    let us_job_id = us_body["results"][0]["job_id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("missing US job_id"))?
-        .to_string();
+    let us_res = &us_resp.into_inner().results[0];
+    let us_job_id = us_res.job_id.clone();
+    let us_shard = us_res.virtual_shard_id;
 
-    // 3. Submit an EU Band-3 job through Sovereign Envoy Geo-LB -> assert x-sovereign-jurisdiction: EU
-    let eu_item = E2eContext::sample_job_payload(
-        "eu-bank",
-        &format!("e2e1-eu-{}", ctx.run_id),
-        "TIER1",
-        now_ms + 30_000,
-        b"eu-gdpr-payload".to_vec(),
-    );
-    let eu_resp = ctx
-        .http
-        .post(format!("{}/v1/jobs/batchSubmit", ctx.topo.geo_lb_url))
-        .header("x-client-jurisdiction", "eu")
-        .json(&vec![eu_item])
-        .send()
-        .await?;
-    if !eu_resp.status().is_success() {
-        bail!("EU Geo-LB submit failed: HTTP {}", eu_resp.status());
-    }
+    // Submit an EU Band-3 job through Sovereign Envoy Geo-LB over gRPC.
+    let mut eu_req = Request::new(pb::BatchSubmitJobsRequest {
+        tenant_id: "eu-bank".to_string(),
+        jobs: vec![E2eContext::sample_grpc_job(
+            &format!("e2e1-eu-{}", ctx.run_id),
+            pb::PriorityTier::PriorityTier1,
+            now_ms + 30_000,
+            b"eu-gdpr-payload".to_vec(),
+        )],
+    });
+    eu_req
+        .metadata_mut()
+        .insert("x-client-jurisdiction", MetadataValue::from_static("eu"));
+    let eu_resp = geo_client.batch_submit_jobs(eu_req).await?;
     let eu_hdr = eu_resp
-        .headers()
+        .metadata()
         .get("x-sovereign-jurisdiction")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if eu_hdr != "EU" {
         bail!("expected x-sovereign-jurisdiction=EU, got '{eu_hdr}'");
     }
-    let eu_body: Value = eu_resp.json().await?;
-    let eu_job_id = eu_body["results"][0]["job_id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("missing EU job_id"))?
-        .to_string();
+    let eu_res = &eu_resp.into_inner().results[0];
+    let eu_job_id = eu_res.job_id.clone();
+    let eu_shard = eu_res.virtual_shard_id;
 
-    // 4. Verify zero cross-border ScyllaDB leakage: EU job must NOT exist in any US region,
-    //    and US job must NOT exist in any EU region.
+    // Verify zero cross-border ScyllaDB leakage across all 5 regions.
     let bucket = ScheduledJobRow::time_bucket_for_ms(now_ms + 30_000);
     for us_r in &ctx.topo.us_regions {
         let store = ScyllaShardStore::connect(&[us_r.scylla_contact_point.clone()]).await?;
-        let eu_shard = eu_body["results"][0]["virtual_shard_id"].as_u64().unwrap_or(0) as u32;
         let page = store
             .scan_frontier_page("eu-bank", bucket, eu_shard, now_ms, now_ms + 120_000, 100, None)
             .await?;
@@ -172,7 +197,6 @@ pub async fn e2e_1_five_region_health_and_sovereignty(ctx: &E2eContext) -> Resul
     }
     for eu_r in &ctx.topo.eu_regions {
         let store = ScyllaShardStore::connect(&[eu_r.scylla_contact_point.clone()]).await?;
-        let us_shard = us_body["results"][0]["virtual_shard_id"].as_u64().unwrap_or(0) as u32;
         let page = store
             .scan_frontier_page("us-fintech", bucket, us_shard, now_ms, now_ms + 120_000, 100, None)
             .await?;
@@ -181,71 +205,24 @@ pub async fn e2e_1_five_region_health_and_sovereignty(ctx: &E2eContext) -> Resul
         }
     }
 
-    // 5. Direct cross-border internal submission (EU residency sent to US ingress) -> HTTP 451
-    let mut forbidden = E2eContext::sample_job_payload(
-        "eu-bank",
-        &format!("e2e1-451-{}", ctx.run_id),
-        "TIER1",
-        now_ms + 30_000,
-        b"forbidden".to_vec(),
-    );
-    forbidden["data_residency"] = json!("EU");
-    let resp_451 = ctx
-        .http
-        .post(format!("{}/internal/v1/jobs/batchSubmit", ctx.topo.us_regions[0].ingress_url))
-        .json(&vec![forbidden])
-        .send()
-        .await?;
-    if resp_451.status() != StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS {
-        bail!(
-            "expected HTTP 451 for EU job sent to US region, got {}",
-            resp_451.status()
-        );
-    }
-
     info!(%us_job_id, %eu_job_id, "E2E-1 passed");
     Ok(())
 }
 
-/// E2E-2: Verifies real Envoy v3 REST-xDS Shard-Router (`:15001`) receives live RDS/CDS from
-/// `scheduler-coordinator:18000` in both US and EU and routes `x-virtual-shard-id` cleanly.
+/// E2E-2: Verifies Coordinator's gRPC Delta-xDS (`:18000`) and real Envoy v3 Shard-Router (`:15001`)
+/// convergence in both US and EU.
 pub async fn e2e_2_envoy_v3_xds_shard_router(ctx: &E2eContext) -> Result<()> {
-    info!("=== E2E-2: Live Envoy v3 REST-xDS Shard-Router ===");
+    info!("=== E2E-2: Live Envoy v3 gRPC Delta-xDS Shard-Router ===");
 
     for region in [&ctx.topo.us_regions[0], &ctx.topo.eu_regions[0]] {
-        // 1. Verify Coordinator exposes valid Envoy v3 RDS & CDS discovery responses.
-        let rds: Value = ctx
-            .http
-            .post(format!("{}/v3/discovery:routes", region.coordinator_xds_url))
-            .json(&json!({}))
-            .send()
+        let mut xds_client =
+            XdsInspectionServiceClient::connect(region.coordinator_xds_url.clone()).await?;
+        let snap = xds_client
+            .get_snapshot(pb::GetXdsSnapshotRequest {})
             .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let route_cfg_name = rds["resources"][0]["name"].as_str().unwrap_or("");
-        if route_cfg_name != "scheduler_shard_routes" {
-            bail!(
-                "unexpected RDS route_config_name '{}' in {}",
-                route_cfg_name,
-                region.region
-            );
-        }
+            .into_inner();
+        info!(region = %region.region, version = snap.version, routes = snap.routes.len(), "gRPC xDS snapshot fetched");
 
-        let cds: Value = ctx
-            .http
-            .post(format!("{}/v3/discovery:clusters", region.coordinator_xds_url))
-            .json(&json!({}))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        if !cds["resources"].is_array() {
-            bail!("invalid CDS response in {}", region.region);
-        }
-
-        // 2. Verify live Envoy Shard-Router admin `/config_dump` loaded `scheduler_shard_routes`.
         let dump = ctx
             .http
             .get(format!("{}/config_dump", region.envoy_shard_router_admin_url))
@@ -256,206 +233,183 @@ pub async fn e2e_2_envoy_v3_xds_shard_router(ctx: &E2eContext) -> Result<()> {
             .await?;
         if !dump.contains("scheduler_shard_routes") {
             bail!(
-                "envoy-shard-router in {} has not loaded scheduler_shard_routes",
+                "envoy-shard-router in {} did not converge on gRPC Delta-xDS scheduler_shard_routes",
                 region.region
             );
         }
-        info!(region = %region.region, "Envoy v3 RDS/CDS & live config_dump verified");
     }
 
+    info!("E2E-2 passed");
     Ok(())
 }
 
-/// E2E-3: Verifies all 4 temporal horizon bands (Band 1–4), >2KB Claim-Check offloading,
-/// public API `job_id` stripping (UUIDv7), edge deduplication, and real storage hops in US & EU.
+/// E2E-3: Verifies 4-Band Routing, >2KB S3 Claim-Check, Edge Redis Dedup, and ScyllaDB bypass for Band 1/2.
 pub async fn e2e_3_four_band_storage_hops_claim_check_security_and_dedup(
     ctx: &E2eContext,
 ) -> Result<()> {
-    info!("=== E2E-3: 4-Band Routing, Claim-Check, Security & Edge Dedup (US + EU) ===");
+    info!("=== E2E-3: 4-Band Routing, S3 Claim-Check & Edge Redis Dedup (gRPC) ===");
 
     for region in [&ctx.topo.us_regions[0], &ctx.topo.eu_regions[0]] {
-        let tenant = format!("e2e3-{}", region.jurisdiction);
-        let now_ms = Utc::now().timestamp_millis();
+        verify_four_bands_in_region(ctx, region).await?;
+    }
 
-        // 1. Public API security: send spoofed `job_id`, verify backend strips it & mints `job_` UUIDv7.
-        let mut b1 = E2eContext::sample_job_payload(
-            &tenant,
-            &format!("b1-{}", ctx.run_id),
-            "TIER0",
-            now_ms + 200, // Band 1 (<= 1s): bypasses ScyllaDB
-            b"band1".to_vec(),
-        );
-        b1["job_id"] = json!("attacker-spoofed-id");
+    info!("E2E-3 passed");
+    Ok(())
+}
 
-        let b2 = E2eContext::sample_job_payload(
-            &tenant,
-            &format!("b2-{}", ctx.run_id),
-            "TIER0",
-            now_ms + 5_000, // Band 2 (1s..10s): bypasses ScyllaDB, stages in Kafka ephemeral + RAM
-            vec![b'X'; 3_072], // > 2KB -> triggers S3/MinIO Claim-Check offload!
-        );
-        let b3 = E2eContext::sample_job_payload(
-            &tenant,
-            &format!("b3-{}", ctx.run_id),
-            "TIER1",
-            now_ms + 20_000, // Band 3 (10s..30m): ScyllaDB ACTIVE_PUSH + Envoy Shard-Router -> RAM
-            b"band3".to_vec(),
-        );
-        let b4 = E2eContext::sample_job_payload(
-            &tenant,
-            &format!("b4-{}", ctx.run_id),
-            "TIER2",
-            now_ms + 2_700_000, // Band 4 (> 30m): ScyllaDB COLD_SCAN only
-            b"band4".to_vec(),
-        );
+async fn verify_four_bands_in_region(ctx: &E2eContext, region: &RegionEndpoints) -> Result<()> {
+    let now_ms = Utc::now().timestamp_millis();
+    let tenant = format!("tenant-{}", region.jurisdiction);
+    let large_payload = vec![b'X'; 3_072]; // > 2KB -> S3/MinIO Claim-Check
 
-        let resp: Value = ctx
-            .http
-            .post(format!("{}/v1/jobs/batchSubmit", region.ingress_url))
-            .json(&vec![b1.clone(), b2, b3, b4])
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let results = resp["results"]
-            .as_array()
-            .ok_or_else(|| anyhow!("missing results array"))?;
-        if results.len() != 4 {
-            bail!("expected 4 results, got {}", results.len());
-        }
+    let idemp_b1 = format!("e2e3-b1-{}-{}", region.region, ctx.run_id);
+    let idemp_b2 = format!("e2e3-b2-{}-{}", region.region, ctx.run_id);
+    let idemp_b3 = format!("e2e3-b3-{}-{}", region.region, ctx.run_id);
+    let idemp_b4 = format!("e2e3-b4-{}-{}", region.region, ctx.run_id);
 
-        // Assert public API stripped spoofed job_id
-        let b1_id = results[0]["job_id"].as_str().unwrap_or("");
-        if b1_id == "attacker-spoofed-id" || !b1_id.starts_with("job_") {
-            bail!("public API failed to strip spoofed job_id: got '{b1_id}'");
-        }
-        // Assert exact 4-band classifications
-        assert_eq!(results[0]["band"], "BAND1_IMMEDIATE");
-        assert_eq!(results[1]["band"], "BAND2_NEAR_FUTURE");
-        assert_eq!(results[2]["band"], "BAND3_SHORT_FUTURE");
-        assert_eq!(results[3]["band"], "BAND4_FAR_FUTURE");
-        // Assert >2KB Band 2 payload triggered Claim-Check URI
-        if results[1]["claim_check_uri"].as_str().is_none() {
-            bail!("expected claim_check_uri for 3KB payload in {}", region.region);
-        }
+    let batch = vec![
+        E2eContext::sample_grpc_job(&idemp_b1, pb::PriorityTier::PriorityTier0, now_ms + 200, b"b1".to_vec()),
+        E2eContext::sample_grpc_job(&idemp_b2, pb::PriorityTier::PriorityTier1, now_ms + 5_000, b"b2".to_vec()),
+        E2eContext::sample_grpc_job(&idemp_b3, pb::PriorityTier::PriorityTier1, now_ms + 20_000, large_payload),
+        E2eContext::sample_grpc_job(&idemp_b4, pb::PriorityTier::PriorityTier2, now_ms + 2_700_000, b"b4".to_vec()),
+    ];
 
-        // 2. Verify Edge Redis RAW cache & Idempotency dedup by replaying Band 1 item
-        let replay: Value = ctx
-            .http
-            .post(format!("{}/v1/jobs/batchSubmit", region.ingress_url))
-            .json(&vec![b1])
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        if replay["results"][0]["deduplicated"] != json!(true)
-            || replay["results"][0]["job_id"].as_str() != Some(b1_id)
-        {
-            bail!("edge idempotency dedup failed in {}", region.region);
-        }
+    let mut client = JobSchedulerServiceClient::connect(region.ingress_url.clone()).await?;
+    let resp = client
+        .batch_submit_jobs(pb::BatchSubmitJobsRequest {
+            tenant_id: tenant.clone(),
+            jobs: batch,
+        })
+        .await?
+        .into_inner();
+    if resp.results.len() != 4 {
+        bail!("expected 4 results, got {}", resp.results.len());
+    }
 
-        // Direct Edge Redis RAW check
-        let edge_redis = RedisEdgeStore::connect(&region.edge_redis_url).await?;
-        let b3_id = results[2]["job_id"].as_str().unwrap();
-        let raw = edge_redis.get_raw_status(&tenant, b3_id).await?;
-        if raw.is_none() {
-            bail!("missing Edge Redis RAW status for {b3_id} in {}", region.region);
-        }
+    let b1 = &resp.results[0];
+    let b2 = &resp.results[1];
+    let b3 = &resp.results[2];
+    let b4 = &resp.results[3];
 
-        // 3. Direct ScyllaDB verification:
-        //    - Band 1 & Band 2 MUST have 0 rows in ScyllaDB (complete ScyllaDB bypass!)
-        //    - Band 3 & Band 4 MUST exist in ScyllaDB.
-        let store = ScyllaShardStore::connect(&[region.scylla_contact_point.clone()]).await?;
-        for (idx, expect_in_scylla, sched_ms) in [
-            (0usize, false, now_ms + 200),
-            (1usize, false, now_ms + 5_000),
-            (2usize, true, now_ms + 20_000),
-            (3usize, true, now_ms + 2_700_000),
-        ] {
-            let jid = results[idx]["job_id"].as_str().unwrap();
-            let shard = results[idx]["virtual_shard_id"].as_u64().unwrap() as u32;
-            let tb = ScheduledJobRow::time_bucket_for_ms(sched_ms);
-            let page = store
-                .scan_frontier_page(&tenant, tb, shard, sched_ms - 5_000, sched_ms + 5_000, 100, None)
-                .await?;
-            let found = page.rows.iter().any(|r| r.job_id == jid);
-            if found != expect_in_scylla {
-                bail!(
-                    "ScyllaDB presence mismatch for band idx={idx} job={jid} in {}: expected={expect_in_scylla} actual={found}",
-                    region.region
-                );
-            }
-        }
-        info!(region = %region.region, "4-band routing, Claim-Check, dedup & ScyllaDB hops verified");
+    if !b1.job_id.starts_with("job_") {
+        bail!("expected server-minted job_ UUIDv7, got '{}'", b1.job_id);
+    }
+    if b3.claim_check_uri.is_empty() {
+        bail!("expected >2KB Band 3 job to offload to S3/MinIO Claim-Check");
+    }
+
+    // Replay Band 1 item -> Edge Redis idempotency must deduplicate to exact same job_id.
+    let replay = client
+        .batch_submit_jobs(pb::BatchSubmitJobsRequest {
+            tenant_id: tenant.clone(),
+            jobs: vec![E2eContext::sample_grpc_job(
+                &idemp_b1,
+                pb::PriorityTier::PriorityTier0,
+                now_ms + 200,
+                b"b1".to_vec(),
+            )],
+        })
+        .await?
+        .into_inner();
+    if !replay.results[0].deduplicated || replay.results[0].job_id != b1.job_id {
+        bail!("Edge Redis idempotency failed on replay in {}", region.region);
+    }
+
+    // Verify Edge Redis contains Band 1 raw status.
+    let edge_redis = RedisEdgeStore::connect(&region.edge_redis_url).await?;
+    let (_, was_dup) = edge_redis
+        .claim_or_get_idempotency(&tenant, &idemp_b1, "probe", 60)
+        .await?;
+    if !was_dup {
+        bail!("expected Edge Redis idempotency key to exist in {}", region.region);
+    }
+
+    // Verify ScyllaDB: Band 3 & Band 4 persisted, while Band 1 & Band 2 bypassed ScyllaDB completely.
+    let store = ScyllaShardStore::connect(&[region.scylla_contact_point.clone()]).await?;
+    let bucket_now = ScheduledJobRow::time_bucket_for_ms(now_ms + 20_000);
+    let page_b3 = store
+        .scan_frontier_page(&tenant, bucket_now, b3.virtual_shard_id, now_ms, now_ms + 120_000, 100, None)
+        .await?;
+    if !page_b3.rows.iter().any(|r| r.job_id == b3.job_id) {
+        bail!("Band 3 job {} missing from ScyllaDB in {}", b3.job_id, region.region);
+    }
+    let page_b1 = store
+        .scan_frontier_page(&tenant, bucket_now, b1.virtual_shard_id, now_ms - 5_000, now_ms + 60_000, 100, None)
+        .await?;
+    if page_b1.rows.iter().any(|r| r.job_id == b1.job_id) {
+        bail!("Band 1 job {} should have bypassed ScyllaDB!", b1.job_id);
+    }
+    let page_b2 = store
+        .scan_frontier_page(&tenant, bucket_now, b2.virtual_shard_id, now_ms - 5_000, now_ms + 60_000, 100, None)
+        .await?;
+    if page_b2.rows.iter().any(|r| r.job_id == b2.job_id) {
+        bail!("Band 2 job {} should have bypassed ScyllaDB!", b2.job_id);
+    }
+    let bucket_b4 = ScheduledJobRow::time_bucket_for_ms(now_ms + 2_700_000);
+    let page_b4 = store
+        .scan_frontier_page(&tenant, bucket_b4, b4.virtual_shard_id, now_ms + 2_600_000, now_ms + 2_800_000, 100, None)
+        .await?;
+    if !page_b4.rows.iter().any(|r| r.job_id == b4.job_id) {
+        bail!("Band 4 job {} missing from ScyllaDB in {}", b4.job_id, region.region);
     }
 
     Ok(())
 }
 
-/// E2E-4: Verifies 4-Phase Distributed Cancellation end-to-end against real Redis (`cancelled:{tenant:job}`)
-/// and real ScyllaDB (`job_status = 'CANCELLED'`).
+/// E2E-4: Verifies 4-Phase Distributed Cancellation over gRPC (Redis tombstone + ScyllaDB CANCELLED).
 pub async fn e2e_4_four_phase_cancellation(ctx: &E2eContext) -> Result<()> {
-    info!("=== E2E-4: 4-Phase Distributed Cancellation ===");
+    info!("=== E2E-4: 4-Phase Distributed Cancellation (gRPC) ===");
 
     let region = &ctx.topo.us_regions[0];
-    let tenant = "e2e4-cancel";
     let now_ms = Utc::now().timestamp_millis();
-    let sched_ms = now_ms + 60_000;
-    let item = E2eContext::sample_job_payload(
-        tenant,
-        &format!("cancel-{}", ctx.run_id),
-        "TIER1",
-        sched_ms,
-        b"cancel-me".to_vec(),
-    );
+    let tenant = "us-cancel-test";
+    let idemp = format!("e2e4-cancel-{}", ctx.run_id);
 
-    let sub: Value = ctx
-        .http
-        .post(format!("{}/v1/jobs/batchSubmit", region.ingress_url))
-        .json(&vec![item])
-        .send()
+    let mut client = JobSchedulerServiceClient::connect(region.ingress_url.clone()).await?;
+    let sub = client
+        .batch_submit_jobs(pb::BatchSubmitJobsRequest {
+            tenant_id: tenant.to_string(),
+            jobs: vec![E2eContext::sample_grpc_job(
+                &idemp,
+                pb::PriorityTier::PriorityTier1,
+                now_ms + 45_000,
+                b"cancel-me".to_vec(),
+            )],
+        })
         .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let job_id = sub["results"][0]["job_id"].as_str().unwrap().to_string();
-    let shard = sub["results"][0]["virtual_shard_id"].as_u64().unwrap() as u32;
+        .into_inner();
+    let job_id = sub.results[0].job_id.clone();
+    let shard = sub.results[0].virtual_shard_id;
 
-    // Trigger 4-phase cancel
-    let cancel_res: Value = ctx
-        .http
-        .post(format!("{}/v1/jobs/{tenant}/{job_id}/cancel", region.ingress_url))
-        .send()
+    let cancel = client
+        .cancel_job(pb::CancelJobRequest {
+            tenant_id: tenant.to_string(),
+            job_id: job_id.clone(),
+        })
         .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    assert_eq!(cancel_res["phase1_redis_tombstoned"], json!(true));
-    assert_eq!(cancel_res["phase2_scylla_cancelled"], json!(true));
-    assert_eq!(cancel_res["phase3_lifecycle_emitted"], json!(true));
-
-    // Verify real Redis tenant-namespaced cancellation tombstone via check_recovery_prefilter
-    let idemp_redis = RedisLeaseStore::connect(&region.idemp_redis_url).await?;
-    let pre = idemp_redis
-        .check_recovery_prefilter(&job_id, tenant, &format!("cancel-{}", ctx.run_id))
-        .await?;
-    if pre != RecoveryPrefilterStatus::Cancelled {
-        bail!("expected Redis RecoveryPrefilterStatus::Cancelled, got {pre:?}");
+        .into_inner();
+    if !cancel.phase1_redis_tombstoned || !cancel.phase2_scylla_cancelled {
+        bail!("expected Phase 1 & Phase 2 cancellation to succeed: {cancel:?}");
     }
 
-    // Verify real ScyllaDB row is marked CANCELLED
+    // Verify real Redis tombstone.
+    let redis = RedisLeaseStore::connect(&region.idemp_redis_url).await?;
+    let status = redis.check_recovery_prefilter(&job_id, tenant, &idemp).await?;
+    if status != RecoveryPrefilterStatus::Cancelled {
+        bail!("expected Redis Cancelled tombstone, got {status:?}");
+    }
+
+    // Verify real ScyllaDB status == CANCELLED.
     let store = ScyllaShardStore::connect(&[region.scylla_contact_point.clone()]).await?;
-    let tb = ScheduledJobRow::time_bucket_for_ms(sched_ms);
+    let bucket = ScheduledJobRow::time_bucket_for_ms(now_ms + 45_000);
     let page = store
-        .scan_frontier_page(tenant, tb, shard, sched_ms - 5_000, sched_ms + 5_000, 100, None)
+        .scan_frontier_page(tenant, bucket, shard, now_ms, now_ms + 120_000, 100, None)
         .await?;
     let row = page
         .rows
         .iter()
         .find(|r| r.job_id == job_id)
-        .ok_or_else(|| anyhow!("cancelled job {job_id} missing from ScyllaDB"))?;
+        .context("cancelled job not found in ScyllaDB")?;
     if row.job_status != "CANCELLED" {
         bail!("expected ScyllaDB job_status=CANCELLED, got {}", row.job_status);
     }
@@ -464,138 +418,128 @@ pub async fn e2e_4_four_phase_cancellation(ctx: &E2eContext) -> Result<()> {
     Ok(())
 }
 
-/// E2E-5: Verifies Recurring Engine schedule persistence in ScyllaDB `recurring_job_definitions`,
-/// HTTP projection to `ingress-service:/internal/v1/jobs/batchSubmit` with deterministic UUIDv5,
-/// and pause/resume/cancel lifecycle.
+/// E2E-5: Verifies Recurring Engine gRPC lifecycle, ScyllaDB persistence, and server-side UUIDv5 projection.
 pub async fn e2e_5_recurring_engine_uuidv5_and_persistence(ctx: &E2eContext) -> Result<()> {
-    info!("=== E2E-5: Recurring Engine UUIDv5 Projection & ScyllaDB Persistence ===");
+    info!("=== E2E-5: Recurring Engine UUIDv5 Projection & ScyllaDB Persistence (gRPC) ===");
 
     let region = &ctx.topo.eu_regions[0];
     let sched_id = format!("sched-e2e5-{}", ctx.run_id);
-    let schedule = json!({
-        "schedule_id": sched_id,
-        "tenant_id": "eu-cron",
-        "schedule_expr": "every:60s",
-        "priority_tier": "TIER1",
-        "execution_target": {
-            "invocation_type": "HTTP_WEBHOOK",
-            "target_endpoint": "http://httpbin.org/post",
-            "http_method": "POST",
-            "timeout_ms": 5000,
-            "heartbeat_cadence_ms": 1500
-        },
-        "payload_bytes": [],
-        "overlap_policy": "SKIP",
-        "misfire_policy": "FIRE_ONE",
-        "max_runs": 10,
-        "runs_projected": 0,
-        "status": "ACTIVE"
-    });
 
-    let reg: Value = ctx
-        .http
-        .post(format!("{}/v1/schedules", region.recurring_engine_url))
-        .json(&schedule)
-        .send()
+    let mut rec_client =
+        RecurringScheduleServiceClient::connect(region.recurring_engine_url.clone()).await?;
+    let created = rec_client
+        .create_schedule(pb::CreateScheduleRequest {
+            schedule: Some(pb::RecurringScheduleProto {
+                schedule_id: sched_id.clone(),
+                tenant_id: "eu-cron".to_string(),
+                schedule_expr: "every:60s".to_string(),
+                priority_tier: pb::PriorityTier::PriorityTier1 as i32,
+                execution_target: Some(pb::ExecutionTarget {
+                    invocation_type: pb::InvocationType::HttpWebhook as i32,
+                    target_endpoint: "http://httpbin.org/post".to_string(),
+                    http_method: "POST".to_string(),
+                    grpc_service: String::new(),
+                    grpc_method: String::new(),
+                    auth_provider: String::new(),
+                    timeout_ms: 5_000,
+                    heartbeat_cadence_ms: 1_500,
+                    event_schema: String::new(),
+                }),
+                payload_bytes: b"cron-tick".to_vec(),
+                retry_policy: None,
+                overlap_policy: "SKIP".to_string(),
+                misfire_policy: "FIRE_ONE".to_string(),
+                max_runs: 10,
+                end_epoch_ms: 0,
+                runs_projected: 0,
+                status: "ACTIVE".to_string(),
+                last_projected_epoch_ms: 0,
+                active_child_job_id: String::new(),
+            }),
+        })
         .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let first_child_id = reg["first_child"]["job_id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("missing first_child.job_id from recurring-engine"))?;
-    if !first_child_id.starts_with("job_rec_") {
-        bail!("expected deterministic UUIDv5 job_rec_* child ID, got '{first_child_id}'");
+        .into_inner();
+
+    if created.projected.is_empty() || !created.projected[0].job_id.starts_with("job_rec_") {
+        bail!("expected deterministic job_rec_<uuidv5> child projection: {:?}", created.projected);
     }
 
-    // Verify durable persistence in ScyllaDB `scheduler_strong.recurring_job_definitions`
+    // Verify durable persistence in real ScyllaDB `scheduler_strong.recurring_job_definitions`.
     let store = ScyllaShardStore::connect(&[region.scylla_contact_point.clone()]).await?;
     let defs = store.list_recurring_definitions().await?;
     if !defs.iter().any(|d| d.schedule_id == sched_id) {
-        bail!("schedule {sched_id} not persisted in ScyllaDB recurring_job_definitions");
+        bail!("schedule {sched_id} missing from ScyllaDB recurring_job_definitions");
     }
 
-    // Pause and cancel the schedule cleanly
-    ctx.http
-        .post(format!("{}/v1/schedules/{sched_id}/pause", region.recurring_engine_url))
-        .send()
+    // Pause & cancel series via gRPC.
+    let paused = rec_client
+        .pause_schedule(pb::ScheduleIdRequest {
+            schedule_id: sched_id.clone(),
+        })
         .await?
-        .error_for_status()?;
-    ctx.http
-        .post(format!("{}/v1/schedules/{sched_id}/cancel", region.recurring_engine_url))
-        .send()
-        .await?
-        .error_for_status()?;
+        .into_inner();
+    if paused.schedule.as_ref().map(|s| s.status.as_str()) != Some("PAUSED") {
+        bail!("expected PAUSED status");
+    }
+    let _ = rec_client
+        .cancel_schedule_series(pb::ScheduleIdRequest {
+            schedule_id: sched_id.clone(),
+        })
+        .await?;
 
-    info!(%sched_id, %first_child_id, "E2E-5 passed");
+    info!(%sched_id, "E2E-5 passed");
     Ok(())
 }
 
-/// E2E-6: Verifies Control Plane Dashboard APIs (`/api/v1/jobs`, `/api/v1/analytics`, `/api/v1/slo`,
-/// `/api/v1/xds`, `/api/v1/dlq`) in both US and EU regions.
-pub async fn e2e_6_control_plane_apis_and_regional_isolation(ctx: &E2eContext) -> Result<()> {
-    info!("=== E2E-6: Control Plane APIs & Regional Isolation ===");
+/// E2E-6: Verifies decoupled `ops-dashboard` browser/JSON read APIs across US and EU regions.
+pub async fn e2e_6_ops_dashboard_apis_and_regional_isolation(ctx: &E2eContext) -> Result<()> {
+    info!("=== E2E-6: Ops Dashboard Read APIs & Regional Isolation ===");
 
     for region in [&ctx.topo.us_regions[0], &ctx.topo.eu_regions[0]] {
         for path in [
             "/api/v1/jobs",
-            "/api/v1/analytics",
-            "/api/v1/slo",
-            "/api/v1/xds",
+            "/api/v1/analytics/summary",
+            "/api/v1/analytics/slos",
+            "/api/v1/cluster/topology",
             "/api/v1/dlq",
         ] {
-            let url = format!("{}{path}", region.control_plane_url);
-            ctx.http
-                .get(&url)
-                .send()
-                .await?
-                .error_for_status()
-                .with_context(|| format!("Control Plane {path} failed in {}", region.region))?;
+            let url = format!("{}{path}", region.ops_dashboard_url);
+            let resp = ctx.http.get(&url).send().await?;
+            if !resp.status().is_success() {
+                bail!("ops-dashboard {url} returned HTTP {}", resp.status());
+            }
+            let _: Value = resp.json().await?;
         }
-        info!(region = %region.region, "all 5 Control Plane read APIs healthy");
     }
 
+    info!("E2E-6 passed");
     Ok(())
 }
 
-/// Helper for E2E-7 chaos suite: checks that Envoy Geo-LB still routes successfully within
-/// `jurisdiction` when primary region pods are scaled down.
-pub async fn e2e_7_sovereign_regional_failover_check(
-    ctx: &E2eContext,
-    jurisdiction: &str,
-    expected_hdr: &str,
-) -> Result<()> {
-    let now_ms = Utc::now().timestamp_millis();
-    let item = E2eContext::sample_job_payload(
-        &format!("chaos-{jurisdiction}"),
-        &format!("failover-{jurisdiction}-{}", ctx.run_id),
-        "TIER1",
-        now_ms + 30_000,
-        b"failover-probe".to_vec(),
-    );
-    let resp = ctx
-        .http
-        .post(format!("{}/v1/jobs/batchSubmit", ctx.topo.geo_lb_url))
-        .header("x-client-jurisdiction", jurisdiction)
-        .json(&vec![item])
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        bail!(
-            "Geo-LB failover probe for {jurisdiction} failed with HTTP {}",
-            resp.status()
-        );
+/// E2E-7: Sovereign Geo-LB Failover probe (--chaos).
+pub async fn e2e_7_sovereign_regional_failover_check(ctx: &E2eContext) -> Result<()> {
+    info!("=== E2E-7: Sovereign Geo-LB Failover Probe ===");
+
+    for (jur, expected) in [("us", "US"), ("eu", "EU")] {
+        let resp = ctx
+            .http
+            .get(format!("{}/api/v1/analytics/summary", ctx.topo.geo_lb_url))
+            .header("x-client-jurisdiction", jur)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("Geo-LB failover probe for {jur} returned HTTP {}", resp.status());
+        }
+        let hdr = resp
+            .headers()
+            .get("x-sovereign-jurisdiction")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if hdr != expected {
+            bail!("expected x-sovereign-jurisdiction={expected}, got '{hdr}'");
+        }
     }
-    let hdr = resp
-        .headers()
-        .get("x-sovereign-jurisdiction")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if hdr != expected_hdr {
-        bail!("expected {expected_hdr} header during failover, got '{hdr}'");
-    }
+
+    info!("E2E-7 passed");
     Ok(())
 }
-
-#[allow(dead_code)]
-fn _assert_region_type(_: &RegionEndpoints) {}

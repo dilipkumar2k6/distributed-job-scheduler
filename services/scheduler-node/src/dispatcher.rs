@@ -83,6 +83,7 @@ impl Dispatcher {
             }
             *count += 1;
 
+            // Publish the task to Kafka with its fencing token and update tick metrics.
             self.dispatch_single(&task, fencing_token).await?;
             report.dispatched_count += 1;
             if task.is_recurring {
@@ -177,6 +178,8 @@ impl Dispatcher {
         let mut rejected = 0usize;
         let now_ms = Utc::now().timestamp_millis();
 
+        // Commit each pending watermark via ScyllaDB Paxos LWT (`IF lease_fencing_token <= τ`);
+        // if rejected, a newer owner holds τ + 1 so immediately self-revoke the shard locally.
         for ((tenant_id, shard_id), (epoch_ms, job_id, token)) in batch {
             let applied = self
                 .store

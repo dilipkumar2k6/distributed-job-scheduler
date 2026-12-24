@@ -113,6 +113,7 @@ impl SchedulerCoordinator {
     /// Queries the authoritative `etcd` leader key (`/scheduler/leaders/{group_id}`) so standby
     /// replicas can redirect `scheduler-node` register/heartbeat RPCs directly to the active leader.
     pub async fn current_leader_id(&self) -> Option<String> {
+        // Fast-path when this replica already holds the leader lease; otherwise query etcd.
         if self.is_leader() {
             return Some(self.config.coordinator_id.clone());
         }
@@ -126,6 +127,7 @@ impl SchedulerCoordinator {
     /// Attempts to become the active leader for `config.group_id`.
     /// On winning leadership, immediately hydrates `XdsControlPlane` from authoritative ScyllaDB `shard_leases`.
     pub async fn try_become_leader(&self) -> Result<bool> {
+        // Attempt atomic 3-AZ etcd CAS leadership acquisition for this coordinator group.
         let won = self
             .elector
             .try_acquire_leadership(
@@ -154,6 +156,7 @@ impl SchedulerCoordinator {
 
     /// Voluntarily steps down from leadership (e.g., on graceful shutdown) and revokes the etcd lease.
     pub async fn resign_leadership(&self) -> Result<()> {
+        // Clear local leadership flag first so in-flight handlers stop mutating before lease revocation.
         self.is_leader.store(false, Ordering::Release);
         self.elector
             .resign_leadership(&self.config.group_id, &self.config.coordinator_id)
@@ -162,12 +165,13 @@ impl SchedulerCoordinator {
 
     /// Rebuilds xDS routing table and node assigned-shard counters from authoritative ScyllaDB `shard_leases`.
     pub async fn hydrate_from_scylla(&self) -> Result<usize> {
+        // Load authoritative shard leases for this coordinator group from ScyllaDB.
         let leases = self
             .store
             .list_shard_leases(Some(&self.config.group_id))
             .await?;
 
-        // Reset assigned_shards counters on known nodes
+        // Reset assigned_shards counters on known nodes and recount from authoritative leases.
         for mut entry in self.nodes.iter_mut() {
             entry.assigned_shards = 0;
         }
@@ -177,6 +181,7 @@ impl SchedulerCoordinator {
             }
         }
 
+        // Reconcile the embedded Envoy xDS routing table, falling back to default pod DNS if unregistered.
         let nodes_ref = &self.nodes;
         let _ = self.xds.reconcile_from_leases(&leases, |owner_id| {
             nodes_ref
@@ -237,6 +242,7 @@ impl SchedulerCoordinator {
         let existing = self.store.get_shard_lease(virtual_shard_id).await?;
         let next_token = existing.as_ref().map(|l| l.fencing_token + 1).unwrap_or(1);
 
+        // Snapshot live nodes and pick an AZ-anti-affine, least-loaded target for this shard.
         let snapshot: Vec<NodeMember> = self.nodes.iter().map(|e| e.value().clone()).collect();
         let target = select_target_node(&snapshot, exclude_node_id, avoid_az)
             .ok_or_else(|| anyhow!("no healthy Scheduler Node available for shard {virtual_shard_id}"))?;
@@ -292,10 +298,12 @@ impl SchedulerCoordinator {
     /// marks them `DEAD`, and immediately fails over all their owned shards with cross-AZ anti-affinity
     /// and bumped fencing tokens (`τ -> τ + 1`).
     pub async fn sweep_dead_nodes(&self, now_ms: i64) -> Result<Vec<ShardAssignment>> {
+        // Standby replicas never mutate shard leases.
         if !self.is_leader() {
             return Ok(Vec::new());
         }
 
+        // Identify nodes whose last heartbeat exceeds the 1,500ms crash-detection threshold.
         let dead_nodes: Vec<(String, String)> = self
             .nodes
             .iter()
@@ -315,6 +323,7 @@ impl SchedulerCoordinator {
             warn!(node_id = %dead_id, "Scheduler Node missed > 1,500ms heartbeats; marked DEAD");
         }
 
+        // Fail over every shard owned by a dead node onto a healthy cross-AZ peer with τ -> τ + 1.
         let leases = self
             .store
             .list_shard_leases(Some(&self.config.group_id))
@@ -339,6 +348,7 @@ impl SchedulerCoordinator {
     /// Graceful maintenance drain (`SIGTERM` / rolling upgrade): marks `node_id` draining
     /// and migrates all its owned shards with bumped fencing tokens (`τ -> τ + 1`).
     pub async fn drain_node(&self, node_id: &str) -> Result<Vec<ShardAssignment>> {
+        // Only the active leader may drain nodes and reassign shard leases.
         if !self.is_leader() {
             return Err(anyhow!("coordinator is STANDBY"));
         }
@@ -354,6 +364,7 @@ impl SchedulerCoordinator {
             n.availability_zone.clone()
         };
 
+        // Migrate every shard currently leased to the draining node onto healthy cross-AZ peers.
         let leases = self
             .store
             .list_shard_leases(Some(&self.config.group_id))
@@ -374,9 +385,12 @@ impl SchedulerCoordinator {
     /// 10-second background orphan reconciliation: guarantees zero unassigned shards across
     /// `[shard_range_start, shard_range_end)`.
     pub async fn reconcile_orphans(&self) -> Result<Vec<ShardAssignment>> {
+        // Standby replicas skip orphan reconciliation.
         if !self.is_leader() {
             return Ok(Vec::new());
         }
+
+        // Gather the managed shard range, authoritative ScyllaDB owners, and live non-draining nodes.
         let managed: Vec<u32> = (self.config.shard_range_start..self.config.shard_range_end).collect();
         let leases = self
             .store
@@ -393,6 +407,7 @@ impl SchedulerCoordinator {
             .map(|e| e.key().clone())
             .collect();
 
+        // Detect shards with missing or dead owners and immediately assign them to healthy nodes.
         let orphans = find_orphaned_shards(&managed, &owners, &live);
         let mut assigned = Vec::new();
         for shard_id in orphans {

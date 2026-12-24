@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 common-types = { workspace = true }
+proto-gen = { workspace = true }
 scylla-kit = { workspace = true }
 kafka-kit = { workspace = true }
 redis-kit = { workspace = true }
@@ -12,7 +13,8 @@ telemetry-kit = { workspace = true }
 scheduler-coordinator = { path = "../scheduler-coordinator" }
 scheduler-node = { path = "../scheduler-node" }
 tokio = { workspace = true }
-axum = { workspace = true }
+tonic = { workspace = true }
+tonic-health = { workspace = true }
 dashmap = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }

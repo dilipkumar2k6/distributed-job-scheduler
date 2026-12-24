@@ -61,6 +61,7 @@ impl InMemoryTestShardStore {
 impl ShardStore for InMemoryTestShardStore {
     async fn upsert_scheduled_job(&self, row: ScheduledJobRow) -> Result<()> {
         let mut st = self.state.write();
+        // Dual-write into the primary time-bucket partition map and the O(1) point-lookup index.
         let pk = (
             row.tenant_id.clone(),
             row.time_bucket,
@@ -75,6 +76,7 @@ impl ShardStore for InMemoryTestShardStore {
 
     async fn mark_job_cancelled(&self, tenant_id: &str, job_id: &str) -> Result<()> {
         let mut st = self.state.write();
+        // Resolve the job's partition & clustering coordinates via `lookup`, then mark CANCELLED in place.
         if let Some((pk, ck)) = st
             .lookup
             .get(&(tenant_id.to_string(), job_id.to_string()))
@@ -99,6 +101,7 @@ impl ShardStore for InMemoryTestShardStore {
         limit: usize,
         cursor: Option<FrontierCursor>,
     ) -> Result<FrontierPage> {
+        // Step 1: Locate the `(tenant_id, time_bucket, virtual_shard_id)` partition BTreeMap.
         let st = self.state.read();
         let pk = (tenant_id.to_string(), time_bucket, virtual_shard_id);
         let Some(part) = st.jobs.get(&pk) else {
@@ -108,6 +111,7 @@ impl ShardStore for InMemoryTestShardStore {
             });
         };
 
+        // Step 2: Filter to `[start_ms, end_ms)` strictly past the pagination cursor, taking `limit + 1` as lookahead.
         let mut matched: Vec<ScheduledJobRow> = part
             .iter()
             .filter(|((sched_time, job_id), _)| {
@@ -125,6 +129,7 @@ impl ShardStore for InMemoryTestShardStore {
             .map(|(_, row)| row.clone())
             .collect();
 
+        // Step 3: If the lookahead row is present, truncate to `limit` and emit the continuation cursor.
         let next_cursor = if matched.len() > limit {
             matched.truncate(limit);
             matched.last().map(|last| FrontierCursor {
@@ -143,6 +148,7 @@ impl ShardStore for InMemoryTestShardStore {
 
     async fn list_tenants_for_shard(&self, virtual_shard_id: u32) -> Result<Vec<String>> {
         let st = self.state.read();
+        // Union distinct tenant IDs across both scheduled job partitions and progress watermarks.
         let mut tenants: Vec<String> = st
             .jobs
             .keys()
@@ -165,6 +171,7 @@ impl ShardStore for InMemoryTestShardStore {
         if lease.updated_at_ms == 0 {
             lease.updated_at_ms = Utc::now().timestamp_millis();
         }
+        // Enforce strict monotonic fencing: reject unless `new_token > existing_token`.
         match st.leases.get(&lease.virtual_shard_id) {
             Some(existing) if existing.fencing_token >= lease.fencing_token => Ok(false),
             _ => {

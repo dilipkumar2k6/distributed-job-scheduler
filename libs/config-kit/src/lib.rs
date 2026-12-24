@@ -57,6 +57,7 @@ impl DynamicConfigStore {
             // cannot grant a single tenant more permits than the pod can safely execute.
             self.tenant_caps.insert(tenant, cap.min(self.max_worker_cap));
         }
+        // Replace partition isolation bindings (Shared vs Dedicated) atomically per entry.
         self.partitions.clear();
         for (part, binding) in snap.partition_classes {
             self.partitions.insert(part, binding);
@@ -91,9 +92,11 @@ impl DynamicConfigStore {
     /// Resolves whether `partition` is `Shared` or `Dedicated`.
     /// Authoritative etcd bindings take precedence over the Kafka message header hint.
     pub fn partition_class(&self, partition: i32, header_hint: Option<&str>) -> PartitionClass {
+        // Authoritative etcd partition binding always overrides the producer header hint.
         if let Some(binding) = self.partitions.get(&partition) {
             return binding.class;
         }
+        // Fall back to the Kafka `x-partition-class` header hint, defaulting to Shared.
         match header_hint.map(|s| s.to_ascii_lowercase()).as_deref() {
             Some("dedicated") => PartitionClass::Dedicated,
             _ => PartitionClass::Shared,

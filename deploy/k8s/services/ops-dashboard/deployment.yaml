@@ -1,0 +1,80 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ops-dashboard
+  namespace: scheduler
+spec:
+  selector:
+    app: ops-dashboard
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090
+    - name: metrics
+      port: 9097
+      targetPort: 9097
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ops-dashboard
+  namespace: scheduler
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: ops-dashboard
+  template:
+    metadata:
+      labels:
+        app: ops-dashboard
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9097"
+    spec:
+      # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
+      nodeSelector:
+        topology.kubernetes.io/jurisdiction: "__JURISDICTION__"
+        topology.kubernetes.io/region: "__REGION__"
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: ops-dashboard
+      containers:
+        - name: ops-dashboard
+          image: ops-dashboard:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: LOCAL_REGION
+              value: "__REGION__" # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
+            - name: SCYLLA_CONTACT_POINTS
+              value: "scylla-0.scylla-headless:9042"
+            - name: REDIS_URL
+              value: "redis://scheduler-idemp-redis-0.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-1.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-2.scheduler-idemp-redis-headless:6379"
+            - name: EDGE_REDIS_URL
+              value: "redis://scheduler-edge-redis-0.scheduler-edge-redis-headless:6379,redis://scheduler-edge-redis-1.scheduler-edge-redis-headless:6379,redis://scheduler-edge-redis-2.scheduler-edge-redis-headless:6379"
+            - name: KAFKA_BROKERS
+              value: "kafka-bulk-headless:9092"
+            - name: S3_ENDPOINT
+              value: "http://minio:9000"
+          ports:
+            - containerPort: 8090
+              name: http
+            - containerPort: 9097
+              name: metrics
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8090
+            initialDelaySeconds: 5
+            periodSeconds: 10

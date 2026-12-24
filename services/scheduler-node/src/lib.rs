@@ -9,6 +9,7 @@ pub mod dispatcher;
 pub mod evict_from_wheel_rpc;
 pub mod feeders;
 pub mod node;
+pub mod prepare_handoff_rpc;
 pub mod shard_table;
 pub mod stage_task_batch_rpc;
 pub mod wheel;

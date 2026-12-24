@@ -14,13 +14,13 @@ A multi-AZ, multi-region **Distributed Job Scheduler** written in Rust and deplo
 
 | Service | Local Port | Metrics | What It Does |
 | :--- | :---: | :---: | :--- |
-| **`control-plane`** | `:8090` | `:9097` | Web Dashboard UI, job explorer, DLQ triage/replay, and multi-window SLO burn-rate engine. |
-| **`ingress-service`** | `:8080` | `:9095` | 4-band job submission, priority clamping, `> 2KB` S3 Claim-Check, `HTTP 451` sovereignty fence, and 4-phase cancellation. |
-| **`scheduler-coordinator`** | `:50052` / `:18000` | `:9094` | 3-AZ `etcd` Raft leader election, Paxos LWT `shard_leases`, `1.5s` failover, and Envoy Delta-xDS server (`:18000`). |
-| **`scheduler-node`** | `:50051` | `:9093` | 64-byte cache-aligned Hierarchical Timing Wheel (`10ms`/`1s`/`1m`), Band 4 loader, `< 2s` crash recovery, WFQ shaper, and `1.5s` watchdog. |
+| **`ops-dashboard`** | `:8090` | `:9097` | Web Dashboard UI, job explorer, DLQ triage/replay, and multi-window SLO burn-rate engine. |
+| **`ingress-service`** | `:50050` *(gRPC)* | `:9095` | 4-band job submission (`JobSchedulerService`), priority clamping, `> 2KB` S3 Claim-Check, sovereignty fence, and 4-phase cancellation. |
+| **`scheduler-coordinator`** | `:50052` / `:18000` *(gRPC)* | `:9094` | 3-AZ `etcd` Raft leader election, Paxos LWT `shard_leases`, `1.5s` failover, and native Envoy v3 gRPC Delta-xDS server (`:18000`). |
+| **`scheduler-node`** | `:50051` *(gRPC)* | `:9093` | 64-byte cache-aligned Hierarchical Timing Wheel (`10ms`/`1s`/`1m`), Band 4 loader, `< 2s` crash recovery, WFQ shaper, and `1.5s` watchdog. |
 | **`dispatch-worker`** | — | `:9091` | Rack-aware Kafka consumer, anti-OOM pause/resume, per-tenant semaphore & circuit breaker, Redis Lua fencing, and HTTP/gRPC execution. |
 | **`deferred-forwarder`** | — | `:9092` | Enforces `.deferred` backoff delays and breaks infinite retry loops (`max_defer_hops`) into DLQ. |
-| **`recurring-engine`** | `:8082` | `:9096` | 5-field cron & interval engine, `UUIDv5` idempotent projection, `Skip`/`Replace`/`Queue` overlap policies, and self-healing reconciliation. |
+| **`recurring-engine`** | `:50053` *(gRPC)* | `:9096` | 5-field cron & interval engine (`RecurringScheduleService`), server-side `UUIDv5` projection, `Skip`/`Replace`/`Queue` overlap policies, and self-healing reconciliation. |
 
 ---
 
@@ -34,7 +34,7 @@ A multi-AZ, multi-region **Distributed Job Scheduler** written in Rust and deplo
 docker compose up -d --build
 ```
 
-Open the interactive Control Plane Web UI: **http://localhost:8090/**
+Open the interactive Ops Dashboard Web UI: **http://localhost:8090/**
 
 ### 2. Run All Unit & In-Process Integration Tests
 
@@ -42,7 +42,7 @@ Open the interactive Control Plane Web UI: **http://localhost:8090/**
 docker build --target test --progress=plain .
 ```
 
-This compiles all **15 workspace packages** and runs every unit test plus all **12 deterministic in-process integration suites** (`services/control-plane/tests/in_process_integration_test.rs`: 4-band routing, Claim-Check, 4-phase cancellation, recurring cron & self-healing, DLQ replay, chaos failover, WFQ fairness, HLC clock skew, US/EU data sovereignty, and P0/P1 restart hydration).
+This compiles all **16 workspace packages** (including `libs/proto-gen` generated from `proto/`) and runs every unit test plus all **12 deterministic in-process integration suites** (`services/ops-dashboard/tests/in_process_integration_test.rs`: 4-band routing, Claim-Check, 4-phase cancellation, recurring cron & self-healing, DLQ replay, chaos failover, WFQ fairness, HLC clock skew, US/EU data sovereignty, and P0/P1 restart hydration).
 
 > For real **live-cluster 5-region E2E tests** against Kubernetes, Envoy Geo-LB, regional Envoy v3 Shard-Routers, ScyllaDB, Redis, Kafka, and MinIO, see [Live 5-Region Sovereign E2E Suite (`tools/sovereign-e2e`)](#live-5-region-sovereign-e2e-suite-toolssovereign-e2e).
 
@@ -72,11 +72,11 @@ To stop the local stack: `docker compose down`.
 ## Repository Layout
 
 ```text
-├── Cargo.toml           # 15-package Rust workspace
+├── Cargo.toml           # 16-package Rust workspace
 ├── Dockerfile           # Multi-stage build (test runner + 9 slim runtime images)
 ├── docker-compose.yml   # One-command local dev stack
-├── proto/scheduler/v1/  # Versioned gRPC & wire contracts (jobs, envelope, stage, coordinator, lifecycle)
-├── libs/                # 6 shared libraries (common-types, kafka-kit, redis-kit, scylla-kit, config-kit, telemetry-kit)
+├── proto/               # Versioned gRPC contracts (`scheduler/v1/*.proto` + Envoy v3 Delta-xDS protos)
+├── libs/                # 7 shared libraries (common-types, proto-gen, kafka-kit, redis-kit, scylla-kit, config-kit, telemetry-kit)
 ├── services/            # 7 Rust microservices + unit & in-process integration tests
 ├── tools/job-gen/       # Synthetic load & burst generator CLI
 ├── tools/sovereign-e2e/ # Live 5-region (3 US + 2 EU) Kubernetes Sovereign E2E test runner
@@ -101,7 +101,7 @@ kind create cluster --config deploy/k8s/kind-5region-sovereign-cluster.yaml
 kubectl get nodes -L topology.kubernetes.io/jurisdiction,topology.kubernetes.io/region
 
 # 2. Build & load all 7 microservice images into kind
-for svc in dispatch-worker deferred-forwarder scheduler-coordinator scheduler-node ingress-service recurring-engine control-plane; do
+for svc in dispatch-worker deferred-forwarder scheduler-coordinator scheduler-node ingress-service recurring-engine ops-dashboard; do
   docker build --target "$svc" -t "${svc}:local" .
   kind load docker-image "${svc}:local" --name scheduler-sovereign-5region
 done
@@ -142,12 +142,12 @@ Optional CLI / env flags on `sovereign-e2e`:
 
 | Suite | Use Cases & Real Storage Hops Verified |
 | :--- | :--- |
-| **`E2E-1`** *(5-Region Health & Sovereignty)* | Health-checks all **30 regional services** across 3 US + 2 EU regions (`ingress-service`, `scheduler-coordinator`, `scheduler-node`, `recurring-engine`, `control-plane`, `envoy-shard-router`). Submits US & EU jobs via `envoy-geo-lb:8088`, asserts `x-sovereign-jurisdiction: US\|EU`, queries **real ScyllaDB** across all 5 regions to prove **zero cross-border data leakage**, and verifies direct cross-border calls fail closed with **`HTTP 451`**. |
+| **`E2E-1`** *(5-Region Health & Sovereignty)* | Health-checks all **30 regional services** across 3 US + 2 EU regions (`ingress-service`, `scheduler-coordinator`, `scheduler-node`, `recurring-engine`, `ops-dashboard`, `envoy-shard-router`). Submits US & EU jobs via `envoy-geo-lb:8088`, asserts `x-sovereign-jurisdiction: US\|EU`, queries **real ScyllaDB** across all 5 regions to prove **zero cross-border data leakage**, and verifies direct cross-border calls fail closed with **`HTTP 451`**. |
 | **`E2E-2`** *(Live Envoy v3 REST-xDS Shard-Router)* | Queries `scheduler-coordinator:18000` (`/v3/discovery:routes` RDS & `/v3/discovery:clusters` CDS) and live `envoy-shard-router:9901/config_dump` in both US and EU to confirm real Envoy converged on `scheduler_shard_routes` (`x-virtual-shard-id` routing + `x-shard-fencing-token` injection). |
 | **`E2E-3`** *(4-Band Routing, Claim-Check, Security & Dedup)* | Submits **Band 1** (`+200ms`), **Band 2** (`+5s`), **Band 3** (`+20s`), **Band 4** (`+45m`), and a **`> 2KB` S3/MinIO Claim-Check** payload in both US and EU. Verifies public API strips spoofed `job_id` (mints `job_<uuidv7>`), replays for Edge Redis idempotency dedup, checks real **Edge Redis** `job:raw:*`, and queries **real ScyllaDB** to confirm Band 3 & Band 4 are persisted while **Band 1 & Band 2 have 0 ScyllaDB rows** (complete ScyllaDB bypass). |
 | **`E2E-4`** *(4-Phase Distributed Cancellation)* | Submits a Band 3 job, cancels via `/v1/jobs/:tenant/:job/cancel`, asserts all 4 cancellation phases, verifies the tenant-namespaced **real Redis** tombstone (`cancelled:{tenant:job}`), and confirms **real ScyllaDB** `job_status = 'CANCELLED'`. |
-| **`E2E-5`** *(Recurring Engine & UUIDv5)* | Registers a cron/interval schedule on `recurring-engine` (EU), verifies durable persistence in **real ScyllaDB** `scheduler_strong.recurring_job_definitions`, verifies deterministic `job_rec_<uuidv5>` child projection over HTTP to `ingress-service:/internal/v1/jobs/batchSubmit`, and tests pause & series cancel. |
-| **`E2E-6`** *(Control Plane APIs & Isolation)* | Verifies all 5 decoupled Control Plane read APIs (`/api/v1/jobs`, `/api/v1/analytics`, `/api/v1/slo`, `/api/v1/xds`, `/api/v1/dlq`) in both US and EU regions. |
+| **`E2E-5`** *(Recurring Engine & UUIDv5)* | Registers a cron/interval schedule on `recurring-engine` (EU), verifies durable persistence in **real ScyllaDB** `scheduler_strong.recurring_job_definitions`, verifies server-derived deterministic `job_rec_<uuidv5>` child projection over HTTP to `ingress-service:/v1/jobs/batchSubmit`, and tests pause & series cancel. |
+| **`E2E-6`** *(Ops Dashboard APIs & Isolation)* | Verifies all 5 decoupled Ops Dashboard read APIs (`/api/v1/jobs`, `/api/v1/analytics`, `/api/v1/slo`, `/api/v1/xds`, `/api/v1/dlq`) in both US and EU regions. |
 | **`E2E-7`** *(Sovereign Failover — `--chaos`)* | Probes `envoy-geo-lb:8088` under regional pod scale-down to confirm US traffic fails over strictly within US (`us-east1` → `us-central1` → `us-west1`) and EU traffic strictly within EU (`europe-west1` → `europe-east1`). |
 
 ---
@@ -164,7 +164,7 @@ Every regional deployment includes **10 HPAs** (plus **1 HPA** on `envoy-geo-lb`
 | **`dispatch-worker`** *(Tier 0/1/2)* | `max <= P` | CPU/RAM or Kafka lag (KEDA) | Capped at partition count `P`; Tier 0 keeps `N+1` headroom |
 | **`deferred-forwarder`** *(Tier 0/1/2)* | `max <= P` | CPU/RAM | Scales independently during downstream outage storms |
 | **`recurring-engine`** | `3 → 12` | CPU `65%` | Capped at `jobs.recurring.project` partitions (`P=12`) |
-| **`control-plane`** | `3 → 15` | CPU `65%` | Decoupled read-path scaling |
+| **`ops-dashboard`** | `3 → 15` | CPU `65%` | Decoupled read-path scaling |
 
 > **Fixed-replica tiers (no HPA):** `scheduler-coordinator` (3-AZ Raft quorum per shard range) and stateful clusters (`kafka-realtime`, `kafka-bulk`, 3 Redis Clusters, `etcd`, 3-AZ `scylla`, HA `prometheus`).
 

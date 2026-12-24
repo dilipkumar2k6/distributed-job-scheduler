@@ -1,26 +1,23 @@
-//! `POST /v1/schedules/:id/resume` RPC handler.
+//! gRPC `RecurringScheduleService/ResumeSchedule` RPC handler (`:50053`).
 //!
-//! Transitions a paused recurring schedule back to `ACTIVE`.
+//! **Invoked by**: External client SDKs and `ops-dashboard` operators resuming a paused schedule.
 
-use crate::engine::RecurringEngine;
-use axum::{
-    extract::{Path, State},
-    http::StatusCode,
-    Json,
-};
-use serde_json::{json, Value};
+use crate::proto_conv::schedule_to_proto;
+use crate::recurring_engine::RecurringEngine;
+use proto_gen::scheduler::v1 as pb;
 use std::sync::Arc;
+use tonic::{Request, Response, Status};
 
-/// Handles `POST /v1/schedules/:id/resume`.
+/// Handles `scheduler.v1.RecurringScheduleService/ResumeSchedule`.
 pub async fn handle(
-    State(engine): State<Arc<RecurringEngine>>,
-    Path(id): Path<String>,
-) -> (StatusCode, Json<Value>) {
+    engine: &Arc<RecurringEngine>,
+    request: Request<pb::ScheduleIdRequest>,
+) -> Result<Response<pb::ScheduleMutationResponse>, Status> {
+    let id = request.into_inner().schedule_id;
     match engine.resume_schedule(&id) {
-        Ok(sched) => (StatusCode::OK, Json(json!(sched))),
-        Err(err) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": err.to_string() })),
-        ),
+        Ok(sched) => Ok(Response::new(pb::ScheduleMutationResponse {
+            schedule: Some(schedule_to_proto(&sched)),
+        })),
+        Err(err) => Err(Status::not_found(err.to_string())),
     }
 }

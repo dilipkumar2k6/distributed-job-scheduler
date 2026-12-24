@@ -237,6 +237,7 @@ pub fn job_term_key(tenant_id: &str, job_id: &str) -> String {
 
 /// Extracts the Redis Cluster hash tag (`{...}`) from a key, if present.
 pub fn extract_hash_tag(key: &str) -> Option<&str> {
+    // Per Redis Cluster spec, the hash tag is the first non-empty `{...}` substring.
     let start = key.find('{')?;
     let rest = &key[start + 1..];
     let end = rest.find('}')?;
@@ -300,9 +301,11 @@ impl RedisLeaseStore {
             })
             .collect();
 
+        // Auto-select Cluster mode when multiple seed nodes or an explicit cluster URI are given.
         if normalized.len() > 1 || explicit_cluster {
             Self::connect_cluster(normalized).await
         } else {
+            // Fall back to a single-node auto-reconnecting ConnectionManager for local dev.
             let client = redis::Client::open(normalized[0].as_str())?;
             let conn = ConnectionManager::new(client).await?;
             Ok(Self {
@@ -374,6 +377,7 @@ impl LeaseStore for RedisLeaseStore {
                 }
             };
 
+        // Short-circuit before minting a fencing token if the job is cancelled or already terminal.
         if is_cancelled {
             return Ok(PreflightOutcome::SkipCancelled);
         }
@@ -423,6 +427,7 @@ impl LeaseStore for RedisLeaseStore {
         fencing_token: u64,
         lease_ttl_ms: u64,
     ) -> Result<bool> {
+        // Match exact `worker_id:fencing_token` owner string via Lua CAS before extending TTL.
         let expected = format!("{worker_id}:{fencing_token}");
         let script = Script::new(LUA_RENEW_LEASE);
         let renewed: i32 = match &self.backend {
@@ -485,6 +490,7 @@ impl LeaseStore for RedisLeaseStore {
             return Ok(FinalizeOutcome::FencingRejected);
         }
 
+        // Step 2: Pipeline both terminal idempotency barriers (`idemp:` and `job:term:`) with retention TTL.
         let val = format!("{terminal_status}:{fencing_token}");
         match &self.backend {
             RedisBackend::Cluster(c) => {
@@ -531,6 +537,7 @@ impl LeaseStore for RedisLeaseStore {
         worker_id: &str,
         fencing_token: u64,
     ) -> Result<bool> {
+        // Delete the lease key via Lua CAS only if it is still owned by this exact worker+token.
         let expected = format!("{worker_id}:{fencing_token}");
         let script = Script::new(LUA_RELEASE_LEASE);
         let released: i32 = match &self.backend {
@@ -560,6 +567,7 @@ impl LeaseStore for RedisLeaseStore {
         tenant_id: &str,
         idempotency_key: &str,
     ) -> Result<RecoveryPrefilterStatus> {
+        // Issue a 1-RTT 4-command pipeline checking cancellation, active lease, and terminal barriers.
         let (is_cancelled, has_lease, idemp_val, term_val): (
             bool,
             bool,
@@ -616,6 +624,7 @@ impl LeaseStore for RedisLeaseStore {
         job_id: &str,
         ttl_secs: u64,
     ) -> Result<()> {
+        // Write the tenant-namespaced cancellation tombstone with a >= 60s minimum TTL floor.
         let key = cancelled_key(tenant_id, job_id);
         match &self.backend {
             RedisBackend::Cluster(c) => {
@@ -668,6 +677,7 @@ impl EdgeStore for RedisEdgeStore {
         candidate_job_id: &str,
         ttl_secs: u64,
     ) -> Result<(String, bool)> {
+        // Execute atomic Lua check-and-set to claim the key or return the existing job_id on retry.
         let key = edge_idemp_key(tenant_id, idempotency_key);
         let script = Script::new(LUA_EDGE_CLAIM_IDEMP);
         let (dedup, job_id): (i32, String) = match &self.backend {
@@ -700,6 +710,7 @@ impl EdgeStore for RedisEdgeStore {
         status_json: &str,
         ttl_secs: u64,
     ) -> Result<()> {
+        // Persist the short-lived Read-After-Write status snapshot with a >= 1s TTL floor.
         let key = edge_raw_key(tenant_id, job_id);
         match &self.backend {
             RedisBackend::Cluster(c) => {

@@ -1,14 +1,31 @@
-//! `GET /xds/snapshot` RPC handler (`:18000`).
+//! gRPC `XdsInspectionService/GetSnapshot` RPC handler (`:18000`).
 //!
-//! Returns the raw human-readable `XdsSnapshot { version, routes }` for the
-//! Control Plane Dashboard and SRE topology debugging.
+//! **Invoked by**: Ops Dashboard / SRE debugging tools and `tools/sovereign-e2e` inspecting
+//! the live human-readable shard-to-node routing table.
 
 use crate::coordinator::SchedulerCoordinator;
-use crate::xds_server::XdsSnapshot;
-use axum::{extract::State, Json};
+use proto_gen::scheduler::v1 as pb;
 use std::sync::Arc;
+use tonic::{Request, Response, Status};
 
-/// Handles `GET /xds/snapshot`.
-pub async fn handle(State(coord): State<Arc<SchedulerCoordinator>>) -> Json<XdsSnapshot> {
-    Json(coord.xds.snapshot())
+/// Handles `scheduler.v1.XdsInspectionService/GetSnapshot`.
+pub async fn handle(
+    coord: &Arc<SchedulerCoordinator>,
+    _request: Request<pb::GetXdsSnapshotRequest>,
+) -> Result<Response<pb::GetXdsSnapshotResponse>, Status> {
+    let snap = coord.xds.snapshot();
+    let routes = snap
+        .routes
+        .into_iter()
+        .map(|(shard_id, r)| pb::ShardRouteProto {
+            virtual_shard_id: shard_id,
+            owner_node_id: r.owner_node_id,
+            owner_endpoint: r.grpc_endpoint,
+            fencing_token: r.fencing_token,
+        })
+        .collect();
+    Ok(Response::new(pb::GetXdsSnapshotResponse {
+        version: snap.version,
+        routes,
+    }))
 }

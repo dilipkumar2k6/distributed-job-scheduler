@@ -33,6 +33,7 @@ impl WorkerMetrics {
         // so parallel unit tests can construct independent `WorkerMetrics` without collisions.
         let registry = Registry::new();
 
+        // Core dispatch latency and pod resource/concurrency gauges.
         let dispatch_e2e_latency_ms = HistogramVec::new(
             HistogramOpts::new(
                 "dispatch_e2e_latency_ms",
@@ -60,6 +61,7 @@ impl WorkerMetrics {
             &["tier", "az"],
         )?;
 
+        // Backpressure, noisy-tenant deflection, and Redis lease/fencing counters.
         let worker_paused_partitions = IntGaugeVec::new(
             Opts::new(
                 "worker_paused_partitions",
@@ -92,6 +94,7 @@ impl WorkerMetrics {
             &["tier"],
         )?;
 
+        // DLQ poison-pill routing and deferred-forwarder re-enqueue counters.
         let dlq_routed_total = IntCounterVec::new(
             Opts::new(
                 "dlq_routed_total",
@@ -108,6 +111,7 @@ impl WorkerMetrics {
             &["tier", "outcome"],
         )?;
 
+        // Register every collector with the isolated registry so `/metrics` exposes them together.
         registry.register(Box::new(dispatch_e2e_latency_ms.clone()))?;
         registry.register(Box::new(worker_inflight_tasks.clone()))?;
         registry.register(Box::new(worker_ram_utilization_ratio.clone()))?;
@@ -134,6 +138,7 @@ impl WorkerMetrics {
 
     /// Encodes all registered metrics into Prometheus text exposition format (`0.0.4`).
     pub fn render_prometheus_text(&self) -> String {
+        // Gather all registered metric families and serialize into Prometheus 0.0.4 text format.
         let metric_families = self.registry.gather();
         let encoder = TextEncoder::new();
         let mut buf = Vec::new();
@@ -155,12 +160,14 @@ pub fn init_tracing() {
 
 /// Spawns lightweight `/metrics` and `/healthz` HTTP server for Prometheus & K8s probes.
 pub async fn serve_metrics(addr: SocketAddr, metrics: Arc<WorkerMetrics>) -> anyhow::Result<()> {
+    // Wire K8s liveness/readiness probes alongside the Prometheus `/metrics` scrape endpoint.
     let m = metrics.clone();
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(|| async { "ready" }))
         .route("/metrics", get(move || async move { m.render_prometheus_text() }));
 
+    // Bind the TCP listener and serve telemetry requests until process shutdown.
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(%addr, "telemetry HTTP server listening (/metrics, /healthz)");
     axum::serve(listener, app).await?;

@@ -57,6 +57,7 @@ pub struct AdapterRegistry {
 impl AdapterRegistry {
     /// Builds an adapter registry with a pooled keep-alive HTTP client for low-latency webhooks/gRPC.
     pub fn new(producer: Arc<dyn DispatchProducer>, sandbox_gateway_url: Option<String>) -> Self {
+        // Configure pooled HTTP/2 keep-alive client for low-latency outbound invocations.
         let http_client = reqwest::Client::builder()
             .pool_max_idle_per_host(128)
             .tcp_keepalive(Duration::from_secs(30))
@@ -75,6 +76,7 @@ impl AdapterRegistry {
         payload: Bytes,
         cancel: CancellationToken,
     ) -> ExecutionOutcome {
+        // Build outbound HTTP request with job metadata, timeout, and W3C trace context headers.
         let method = reqwest::Method::from_bytes(env.execution_target.http_method.as_bytes())
             .unwrap_or(reqwest::Method::POST);
         let timeout = Duration::from_millis(env.execution_target.timeout_ms.max(100));
@@ -108,6 +110,7 @@ impl AdapterRegistry {
             res = req.send() => res,
         };
 
+        // Map HTTP response status (with Retry-After) or transport errors into ExecutionOutcome.
         match resp {
             Ok(r) => map_http_status(r.status().as_u16(), parse_retry_after_ms(r.headers())),
             Err(e) if e.is_timeout() || e.is_connect() => ExecutionOutcome::TransientError {
@@ -204,6 +207,7 @@ impl AdapterRegistry {
             .filter(|s| !s.is_empty())
             .unwrap_or(&env.execution_target.target_endpoint);
 
+        // Populate job correlation headers and optional CloudEvents type metadata.
         let mut headers = HashMap::new();
         headers.insert("x-job-id".to_string(), env.job_id.clone());
         headers.insert("x-tenant-id".to_string(), env.tenant_id.clone());
@@ -212,6 +216,7 @@ impl AdapterRegistry {
             headers.insert("ce-type".to_string(), schema.clone());
         }
 
+        // Produce payload to tenant Kafka topic; broker failures retry as transient errors.
         match self
             .producer
             .send(topic, &env.job_id, &payload, &headers)
@@ -259,6 +264,7 @@ impl AdapterRegistry {
             res = req.send() => res,
         };
 
+        // Translate sandbox gateway HTTP status or transport failure into ExecutionOutcome.
         match resp {
             Ok(r) => map_http_status(r.status().as_u16(), parse_retry_after_ms(r.headers())),
             Err(e) => ExecutionOutcome::TransientError {
@@ -277,6 +283,7 @@ impl ExecutionAdapter for AdapterRegistry {
         payload: Bytes,
         cancel: CancellationToken,
     ) -> ExecutionOutcome {
+        // Dispatch to the protocol-specific adapter matching the task's invocation type.
         match env.execution_target.invocation_type {
             InvocationType::HttpWebhook => self.exec_http_webhook(env, payload, cancel).await,
             InvocationType::Grpc => self.exec_grpc(env, payload, cancel).await,
@@ -293,6 +300,7 @@ impl ExecutionAdapter for AdapterRegistry {
 /// 2xx succeeds; 429 and 5xx are transient (retryable); other 4xx are treated as permanent
 /// client/payload errors and routed straight to the DLQ.
 pub fn map_http_status(code: u16, retry_after_ms: Option<u64>) -> ExecutionOutcome {
+    // Classify 2xx as success, 429/5xx as transient retries, and other 4xx as permanent DLQ errors.
     match code {
         200..=299 => ExecutionOutcome::Success,
         429 | 500 | 502 | 503 | 504 => ExecutionOutcome::TransientError {

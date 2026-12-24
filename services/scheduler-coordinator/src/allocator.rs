@@ -107,6 +107,7 @@ pub fn find_orphaned_shards(
     current_owners: &HashMap<u32, String>,
     live_nodes: &HashSet<String>,
 ) -> Vec<u32> {
+    // Flag any managed shard that has no lease record or whose recorded owner is no longer live.
     managed_shards
         .iter()
         .copied()

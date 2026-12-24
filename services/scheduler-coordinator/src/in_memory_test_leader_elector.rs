@@ -80,6 +80,7 @@ impl LeaderElector for InMemoryTestLeaderElector {
     }
 
     async fn resign_leadership(&self, group_id: &str, candidate_id: &str) -> Result<()> {
+        // Release the group lock and notify watchers only if `candidate_id` currently owns it.
         let mut map = self.leaders.lock();
         if map
             .get(group_id)

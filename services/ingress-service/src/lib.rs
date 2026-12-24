@@ -11,7 +11,6 @@ pub mod in_memory_test_claim_check_store;
 pub mod in_memory_test_scheduler_node_router;
 pub mod ingress_models;
 pub mod ingress_service;
-pub mod internal_batch_submit_jobs_rpc;
 pub mod payload_offload_store;
 pub mod scheduler_node_router;
 

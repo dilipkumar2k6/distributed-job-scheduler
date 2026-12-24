@@ -105,6 +105,7 @@ impl StageTaskBatchHandler {
             });
         };
 
+        // Refuse pushes when the shard is Draining or Revoked (only Active/Loading may accept).
         if owned.state != ShardState::Active && owned.state != ShardState::Loading {
             return Err(StageError::NotOwner {
                 virtual_shard_id: req.virtual_shard_id,
@@ -124,6 +125,7 @@ impl StageTaskBatchHandler {
             });
         }
 
+        // Stage each task into the timing wheel with O(1) per-shard deduplication.
         let mut staged = 0usize;
         let mut deduped = 0usize;
         for item in req.tasks {
@@ -206,6 +208,7 @@ impl LoaderEngine {
         now_ms: i64,
     ) -> Result<LoaderReport> {
         let mut report = LoaderReport::default();
+        // Bail out early if this node no longer holds an active lease/watchdog for the shard.
         if self.shard_table.active_token(virtual_shard_id).is_none() {
             return Ok(report);
         }
@@ -216,6 +219,7 @@ impl LoaderEngine {
         let end_bucket = ScheduledJobRow::time_bucket_for_ms((frontier_end_ms - 1).max(frontier_start_ms));
 
         for tb in start_bucket..=end_bucket {
+            // Cursor-paginate through each hourly bucket and stage non-cancelled Band 4 rows.
             let mut cursor = None;
             loop {
                 let page = self
@@ -396,6 +400,7 @@ impl LoaderEngine {
             }
         }
 
+        // All tenants and hourly buckets are rehydrated; mark the shard Active for normal dispatch.
         self.shard_table
             .set_state(virtual_shard_id, ShardState::Active);
         Ok(report)

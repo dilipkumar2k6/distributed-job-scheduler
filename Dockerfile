@@ -29,7 +29,7 @@ RUN cargo build --release \
     --bin scheduler-node \
     --bin ingress-service \
     --bin recurring-engine \
-    --bin control-plane \
+    --bin ops-dashboard \
     --bin job-gen \
     --bin sovereign-e2e
 
@@ -75,12 +75,12 @@ COPY --from=build-release /workspace/target/release/recurring-engine /usr/local/
 EXPOSE 8082 9096
 ENTRYPOINT ["/usr/local/bin/recurring-engine"]
 
-# Runtime image: control-plane
-FROM debian:bookworm-slim AS control-plane
+# Runtime image: ops-dashboard
+FROM debian:bookworm-slim AS ops-dashboard
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
-COPY --from=build-release /workspace/target/release/control-plane /usr/local/bin/control-plane
+COPY --from=build-release /workspace/target/release/ops-dashboard /usr/local/bin/ops-dashboard
 EXPOSE 8090 9097
-ENTRYPOINT ["/usr/local/bin/control-plane"]
+ENTRYPOINT ["/usr/local/bin/ops-dashboard"]
 
 # Runtime image: job-gen (load & test generator CLI)
 FROM debian:bookworm-slim AS job-gen

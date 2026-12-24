@@ -1,23 +1,30 @@
 //! Binary entrypoint for `scheduler-coordinator`.
 //!
 //! Boots a stateless Coordinator replica participating in a 3-AZ `etcd` Raft group,
-//! exposes the Scheduler Node control API (`:50052`), the Envoy v3 REST-xDS HTTP/JSON
-//! control plane (`:18000`), and Prometheus `/metrics` (`:9094`).
+//! exposes the pure `tonic` gRPC control plane (`:50052`), the native Envoy v3 gRPC
+//! Delta-xDS + `XdsInspectionService` server (`:18000`), and Prometheus `/metrics` (`:9094`).
 
 use anyhow::Result;
-use axum::{
-    routing::{get, post},
-    Router,
-};
 use chrono::Utc;
 use clap::Parser;
+use proto_gen::envoy::service::cluster::v3::cluster_discovery_service_server::ClusterDiscoveryServiceServer;
+use proto_gen::envoy::service::route::v3::route_discovery_service_server::RouteDiscoveryServiceServer;
+use proto_gen::scheduler::v1 as pb;
+use proto_gen::scheduler::v1::scheduler_coordinator_service_server::{
+    SchedulerCoordinatorService, SchedulerCoordinatorServiceServer,
+};
+use proto_gen::scheduler::v1::xds_inspection_service_server::{
+    XdsInspectionService, XdsInspectionServiceServer,
+};
 use scheduler_coordinator::coordinator::{CoordinatorConfig, SchedulerCoordinator};
 use scheduler_coordinator::election::{EtcdLeaderElector, LeaderElector};
 use scheduler_coordinator::in_memory_test_leader_elector::InMemoryTestLeaderElector;
+use scheduler_coordinator::xds_clusters_rpc::EnvoyCdsGrpcServer;
+use scheduler_coordinator::xds_routes_rpc::EnvoyRdsGrpcServer;
 use scheduler_coordinator::xds_server::XdsControlPlane;
 use scheduler_coordinator::{
     drain_node_rpc, get_leader_rpc, heartbeat_node_rpc, register_node_rpc, xds_ack_rpc,
-    xds_clusters_rpc, xds_routes_rpc, xds_snapshot_rpc,
+    xds_snapshot_rpc,
 };
 use scylla_kit::in_memory_test_shard_store::InMemoryTestShardStore;
 use scylla_kit::{ScyllaShardStore, ShardStore};
@@ -25,6 +32,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use telemetry_kit::{init_tracing, serve_metrics, WorkerMetrics};
+use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 /// CLI and environment configuration for a Zonal Coordinator replica.
@@ -53,13 +61,79 @@ struct Args {
     metrics_addr: SocketAddr,
 }
 
+/// Thin `tonic` gRPC service adapter delegating each control-plane RPC to its dedicated module.
+struct CoordinatorGrpcServer {
+    coord: Arc<SchedulerCoordinator>,
+}
+
+#[tonic::async_trait]
+impl SchedulerCoordinatorService for CoordinatorGrpcServer {
+    async fn register_scheduler_node(
+        &self,
+        request: Request<pb::RegisterSchedulerNodeRequest>,
+    ) -> Result<Response<pb::RegisterSchedulerNodeResponse>, Status> {
+        register_node_rpc::handle(&self.coord, request).await
+    }
+
+    async fn heartbeat(
+        &self,
+        request: Request<pb::HeartbeatRequest>,
+    ) -> Result<Response<pb::HeartbeatResponse>, Status> {
+        heartbeat_node_rpc::handle(&self.coord, request).await
+    }
+
+    async fn shard_assigned_ack(
+        &self,
+        _request: Request<pb::ShardAssignedAckRequest>,
+    ) -> Result<Response<pb::ShardAssignedAckResponse>, Status> {
+        Ok(Response::new(pb::ShardAssignedAckResponse {
+            acknowledged: true,
+        }))
+    }
+
+    async fn drain_node(
+        &self,
+        request: Request<pb::DrainNodeRequest>,
+    ) -> Result<Response<pb::DrainNodeResponse>, Status> {
+        drain_node_rpc::handle(&self.coord, request).await
+    }
+
+    async fn get_leader(
+        &self,
+        request: Request<pb::GetLeaderRequest>,
+    ) -> Result<Response<pb::GetLeaderResponse>, Status> {
+        get_leader_rpc::handle(&self.coord, request).await
+    }
+}
+
+/// Thin `tonic` gRPC adapter for `XdsInspectionService` on `:18000`.
+struct XdsInspectionGrpcServer {
+    coord: Arc<SchedulerCoordinator>,
+}
+
+#[tonic::async_trait]
+impl XdsInspectionService for XdsInspectionGrpcServer {
+    async fn get_snapshot(
+        &self,
+        request: Request<pb::GetXdsSnapshotRequest>,
+    ) -> Result<Response<pb::GetXdsSnapshotResponse>, Status> {
+        xds_snapshot_rpc::handle(&self.coord, request).await
+    }
+
+    async fn record_ack(
+        &self,
+        request: Request<pb::RecordXdsAckRequest>,
+    ) -> Result<Response<pb::RecordXdsAckResponse>, Status> {
+        xds_ack_rpc::handle(&self.coord, request).await
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
 
-    // Fall back to in-memory implementations when external cluster endpoints are omitted
-    // so local dev and integration tests can boot without etcd or ScyllaDB.
+    // Wire etcd Raft elector and ScyllaDB ShardStore (in-memory fallbacks when unset for local dev).
     let elector: Arc<dyn LeaderElector> = if args.etcd_endpoint.trim().is_empty() {
         Arc::new(InMemoryTestLeaderElector::new())
     } else {
@@ -96,7 +170,6 @@ async fn main() -> Result<()> {
         store,
         XdsControlPlane::new(),
     ));
-    // Immediately attempt 3-AZ Raft election; standby replicas remain passive until promoted.
     let _ = coord.try_become_leader().await?;
 
     // Background 500ms dead-node failover + 10s orphan reconciliation loop.
@@ -119,7 +192,7 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Spawn Prometheus /metrics server
+    // Spawn Prometheus `/metrics` server.
     let metrics = Arc::new(WorkerMetrics::new()?);
     let metrics_addr = args.metrics_addr;
     tokio::spawn(async move {
@@ -128,32 +201,46 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Spawn Envoy v3 REST-xDS server on :18000
-    let xds_app = Router::new()
-        .route("/xds/snapshot", get(xds_snapshot_rpc::handle))
-        .route("/v3/discovery:routes", post(xds_routes_rpc::handle))
-        .route("/v3/discovery:clusters", post(xds_clusters_rpc::handle))
-        .route("/xds/ack", post(xds_ack_rpc::handle))
-        .with_state(coord.clone());
+    // Spawn native Envoy v3 gRPC Delta-xDS + XdsInspectionService on :18000.
+    let xds_coord = coord.clone();
     let xds_addr = args.xds_addr;
     tokio::spawn(async move {
-        if let Ok(listener) = tokio::net::TcpListener::bind(xds_addr).await {
-            info!(%xds_addr, "Envoy Delta-xDS server listening");
-            let _ = axum::serve(listener, xds_app).await;
+        let (mut xds_health_rep, xds_health_svc) = tonic_health::server::health_reporter();
+        xds_health_rep
+            .set_serving::<XdsInspectionServiceServer<XdsInspectionGrpcServer>>()
+            .await;
+        info!(%xds_addr, "Envoy v3 gRPC Delta-xDS server listening");
+        if let Err(err) = tonic::transport::Server::builder()
+            .add_service(xds_health_svc)
+            .add_service(RouteDiscoveryServiceServer::new(EnvoyRdsGrpcServer {
+                coord: xds_coord.clone(),
+            }))
+            .add_service(ClusterDiscoveryServiceServer::new(EnvoyCdsGrpcServer {
+                coord: xds_coord.clone(),
+            }))
+            .add_service(XdsInspectionServiceServer::new(XdsInspectionGrpcServer {
+                coord: xds_coord,
+            }))
+            .serve(xds_addr)
+            .await
+        {
+            warn!(error = %err, "Envoy gRPC Delta-xDS server exited");
         }
     });
 
-    // Control API on :50052
-    let control_app = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
-        .route("/v1/leader", get(get_leader_rpc::handle))
-        .route("/v1/nodes/register", post(register_node_rpc::handle))
-        .route("/v1/nodes/heartbeat", post(heartbeat_node_rpc::handle))
-        .route("/v1/nodes/:node_id/drain", post(drain_node_rpc::handle))
-        .with_state(coord);
+    // Start pure `tonic` gRPC control plane + standard gRPC health service on :50052.
+    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<SchedulerCoordinatorServiceServer<CoordinatorGrpcServer>>()
+        .await;
 
-    let listener = tokio::net::TcpListener::bind(args.control_addr).await?;
-    info!(addr = %args.control_addr, "scheduler-coordinator control plane listening");
-    axum::serve(listener, control_app).await?;
+    info!(addr = %args.control_addr, "scheduler-coordinator gRPC control plane listening");
+    tonic::transport::Server::builder()
+        .add_service(health_service)
+        .add_service(SchedulerCoordinatorServiceServer::new(
+            CoordinatorGrpcServer { coord },
+        ))
+        .serve(args.control_addr)
+        .await?;
     Ok(())
 }

@@ -43,6 +43,7 @@ pub trait LeaderElector: Send + Sync {
 fn b64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    // Pack each 3-byte chunk into a 24-bit triple and emit 4 base64 characters with '=' padding.
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -76,10 +77,12 @@ fn b64_decode(input: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     }
+    // Strip ASCII whitespace and reject malformed inputs that are not 4-character aligned.
     let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if bytes.len() % 4 != 0 {
         return None;
     }
+    // Decode each 4-character quantum back into 1-3 raw bytes, respecting trailing '=' padding.
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
     for chunk in bytes.chunks_exact(4) {
         let v0 = val(chunk[0])? as u32;
@@ -124,6 +127,7 @@ impl EtcdLeaderElector {
     }
 
     async fn revoke_lease(&self, lease_id: &str) {
+        // Best-effort lease revocation in etcd to immediately release any attached leader keys.
         let url = format!("{}/v3/lease/revoke", self.endpoint);
         let _ = self
             .http
@@ -205,6 +209,7 @@ impl LeaderElector for EtcdLeaderElector {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        // CAS won: persist the active lease ID for KeepAlive renewals and notify local watchers.
         if succeeded {
             self.leases.lock().insert(group_id.to_string(), lease_id);
             let _ = self
@@ -261,6 +266,7 @@ impl LeaderElector for EtcdLeaderElector {
     }
 
     async fn resign_leadership(&self, group_id: &str, candidate_id: &str) -> Result<()> {
+        // Remove the tracked lease locally, revoke it in etcd so standbys can promote, and notify watchers.
         let lease_id = self.leases.lock().remove(group_id);
         if let Some(id) = lease_id {
             self.revoke_lease(&id).await;
@@ -272,6 +278,7 @@ impl LeaderElector for EtcdLeaderElector {
     }
 
     async fn current_leader(&self, group_id: &str) -> Result<Option<String>> {
+        // Query `/scheduler/leaders/{group_id}` via etcd v3 HTTP range RPC.
         let url = format!("{}/v3/kv/range", self.endpoint);
         let key_b64 = b64_encode(Self::leader_key(group_id).as_bytes());
         let resp = self
@@ -283,6 +290,7 @@ impl LeaderElector for EtcdLeaderElector {
         if !resp.status().is_success() {
             return Ok(None);
         }
+        // Base64-decode the first KV value returned by etcd into the active leader ID.
         let body: serde_json::Value = resp.json().await?;
         let leader = body
             .pointer("/kvs/0/value")

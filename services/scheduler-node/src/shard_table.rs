@@ -73,9 +73,11 @@ impl ShardTable {
     /// Checks the monotonic watchdog; if expired, self-revokes ALL owned shards immediately
     /// and returns the list of revoked `virtual_shard_id`s.
     pub fn enforce_watchdog(&self) -> Vec<u32> {
+        // Fast-path when coordinator heartbeats/lease syncs are within the 1,500ms monotonic window.
         if self.is_watchdog_alive() {
             return Vec::new();
         }
+        // Watchdog expired: self-revoke every non-revoked shard to guarantee zero zombie dispatches.
         let mut revoked = Vec::new();
         for mut entry in self.shards.iter_mut() {
             if entry.state != ShardState::Revoked {
@@ -136,6 +138,7 @@ impl ShardTable {
 
     /// Returns all shards currently in `ShardState::Active`, or an empty list if the watchdog expired.
     pub fn active_shards(&self) -> Vec<OwnedShard> {
+        // Fail closed on watchdog expiry so background loops never act on stale shard ownership.
         if !self.is_watchdog_alive() {
             return Vec::new();
         }

@@ -134,6 +134,7 @@ impl PriorityTier {
     /// Canonical tier profile defaults from KAFKA_DISPATCH_CONSUMER_DESIGN.md Section 4.1.
     pub fn defaults(self) -> TierProfile {
         match self {
+            // Tier 0 (critical): tight poll/drain budgets and smaller batches for ultra-low tail latency.
             Self::Tier0 => TierProfile {
                 tier: self,
                 max_poll_records: 100,
@@ -149,6 +150,7 @@ impl PriorityTier {
                 sigterm_drain_grace_ms: 10_000,
                 max_defer_hops: 20,
             },
+            // Tier 1 (standard): balanced batching, concurrency, and drain windows for general traffic.
             Self::Tier1 => TierProfile {
                 tier: self,
                 max_poll_records: 250,
@@ -164,6 +166,7 @@ impl PriorityTier {
                 sigterm_drain_grace_ms: 15_000,
                 max_defer_hops: 20,
             },
+            // Tier 2 (bulk): larger fetch batches and higher concurrency tuned for Spot VM workloads.
             Self::Tier2 => TierProfile {
                 tier: self,
                 max_poll_records: 500,
@@ -427,6 +430,18 @@ impl TaskExecutionEnvelope {
         format!("job_{}", Uuid::now_v7())
     }
 
+    /// Mints a deterministic RFC 9562 **UUIDv5** child `job_id` from `(parent_job_id, scheduled_epoch_ms)`
+    /// for recurring schedules. Guarantees that concurrent projection pods or 30s stall-reconciler
+    /// retries converge on the exact same `job_id` across Edge Redis, ScyllaDB `PRIMARY KEY`,
+    /// Timing Wheel, and Worker Redis even if Edge Redis TTL expires.
+    pub fn mint_recurring_job_id(parent_job_id: &str, scheduled_epoch_ms: i64) -> String {
+        let name = format!("{parent_job_id}:{scheduled_epoch_ms}");
+        format!(
+            "job_rec_{}",
+            Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes())
+        )
+    }
+
     /// Returns `true` if the job carries a hard deadline and `now_ms` has passed it.
     pub fn is_past_deadline(&self, now_ms: i64) -> bool {
         self.deadline_epoch_ms.map(|d| now_ms > d).unwrap_or(false)
@@ -501,6 +516,7 @@ impl LifecycleEvent {
 
 /// Deterministic error fingerprint hash (SHA-256 prefix) for DLQ grouping & alerting.
 pub fn compute_error_fingerprint(category: &str, detail: &str) -> String {
+    // Hash `category:detail` with SHA-256 and keep a 12-hex-char prefix for stable DLQ grouping.
     let mut hasher = Sha256::new();
     hasher.update(category.as_bytes());
     hasher.update(b":");

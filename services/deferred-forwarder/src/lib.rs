@@ -51,6 +51,7 @@ pub fn evaluate_deferred_record(
         let delta = (deliver_after_ms - now_ms) as u64;
         return ForwardDecision::WaitMs(delta.min(250));
     }
+    // 4. Record has matured and is within hop/deadline bounds: re-enqueue to active dispatch.
     ForwardDecision::ReEnqueueActive
 }
 
@@ -68,6 +69,7 @@ pub async fn forward_or_dlq(
     producer: &Arc<dyn DispatchProducer>,
     metrics: &Arc<WorkerMetrics>,
 ) -> Result<ForwardDecision> {
+    // Deserialize deferred payload; isolate corrupt poison pills straight into DLQ.
     let env: TaskExecutionEnvelope = match serde_json::from_slice(raw_payload) {
         Ok(e) => e,
         Err(e) => {
@@ -86,6 +88,7 @@ pub async fn forward_or_dlq(
         }
     };
 
+    // Evaluate maturity timestamp, hop-count loop breaker, and hard deadline.
     let decision = evaluate_deferred_record(
         now_epoch_ms(),
         deliver_after_ms,
@@ -95,6 +98,7 @@ pub async fn forward_or_dlq(
     );
 
     match decision {
+        // Not yet mature: propagate bounded wait slice to the consumer loop.
         ForwardDecision::WaitMs(ms) => Ok(ForwardDecision::WaitMs(ms)),
         ForwardDecision::ReEnqueueActive => {
             // Preserve `x-defer-count` across hops so the loop breaker accurately counts total deflections.
@@ -110,6 +114,7 @@ pub async fn forward_or_dlq(
             Ok(ForwardDecision::ReEnqueueActive)
         }
         ForwardDecision::RouteToDlq => {
+            // Compute error fingerprint and publish dead-lettered record to the tier DLQ.
             let fp = compute_error_fingerprint("DEFER_DEADLINE_EXCEEDED", &env.tenant_id);
             let mut hdrs = HashMap::new();
             hdrs.insert(HEADER_ERROR_FINGERPRINT.to_string(), fp.clone());
@@ -117,6 +122,7 @@ pub async fn forward_or_dlq(
             producer
                 .send(&tier.dlq_topic(), &env.job_id, raw_payload, &hdrs)
                 .await?;
+            // Emit terminal DeadLettered lifecycle event for audit and control-plane tracking.
             let event = LifecycleEvent::new(
                 &env,
                 JobLifecycleState::DeadLettered,
@@ -136,6 +142,7 @@ pub async fn forward_or_dlq(
                     )
                     .await;
             }
+            // Record deferred forwarding and DLQ routing counters.
             metrics
                 .deferred_forwarded_total
                 .with_label_values(&[tier.as_slug(), "dlq"])

@@ -1,22 +1,20 @@
-//! `POST /v1/evict/:job_id` RPC handler (`EvictFromWheel`).
+//! gRPC `InternalStagingService/EvictFromWheel` RPC handler (`:50051`).
 //!
-//! Invoked during Phase 2 of `CancelJob` (routed via Envoy Shard-Router on
-//! `x-virtual-shard-id`) to immediately evict a cancelled job from this node's
-//! in-memory `HierarchicalTimingWheel` in O(1) time.
+//! **Invoked by**: `ingress-service` (`cancel_job` Phase 2, routed through
+//! `envoy-shard-router` on `x-virtual-shard-id`) to immediately evict a cancelled job
+//! from this node's in-memory `HierarchicalTimingWheel` in O(1) time.
 
 use crate::node::SchedulerNode;
-use axum::{
-    extract::{Path, State},
-    Json,
-};
-use serde_json::{json, Value};
+use proto_gen::scheduler::v1 as pb;
 use std::sync::Arc;
+use tonic::{Request, Response, Status};
 
-/// Handles `POST /v1/evict/:job_id`.
+/// Handles `scheduler.v1.InternalStagingService/EvictFromWheel`.
 pub async fn handle(
-    State(node): State<Arc<SchedulerNode>>,
-    Path(job_id): Path<String>,
-) -> Json<Value> {
-    let evicted = node.wheel.evict_job(&job_id);
-    Json(json!({ "job_id": job_id, "evicted": evicted }))
+    node: &Arc<SchedulerNode>,
+    request: Request<pb::EvictFromWheelRequest>,
+) -> Result<Response<pb::EvictFromWheelResponse>, Status> {
+    let req = request.into_inner();
+    let evicted = node.wheel.evict_job(&req.job_id);
+    Ok(Response::new(pb::EvictFromWheelResponse { evicted }))
 }

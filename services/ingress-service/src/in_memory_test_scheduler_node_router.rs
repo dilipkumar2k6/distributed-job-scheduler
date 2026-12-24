@@ -50,12 +50,14 @@ impl InMemoryTestSchedulerNodeRouter {
 #[async_trait]
 impl SchedulerNodeRouter for InMemoryTestSchedulerNodeRouter {
     async fn stage_batch(&self, mut req: StageTaskBatchRequest, now_ms: i64) -> Result<()> {
+        // Resolve shard owner via xDS and populate fencing token if unspecified.
         let Some(route) = self.xds.route_for_shard(req.virtual_shard_id) else {
             return Ok(());
         };
         if req.fencing_token == 0 {
             req.fencing_token = route.fencing_token;
         }
+        // Look up the in-memory SchedulerNode and forward the staged batch.
         let node = self
             .nodes
             .get(&route.owner_node_id)
@@ -73,6 +75,7 @@ impl SchedulerNodeRouter for InMemoryTestSchedulerNodeRouter {
     }
 
     async fn evict_job(&self, virtual_shard_id: u32, job_id: &str) -> Result<bool> {
+        // Resolve owning SchedulerNode via xDS and evict the job from its RAM timing wheel.
         let Some(route) = self.xds.route_for_shard(virtual_shard_id) else {
             return Ok(false);
         };

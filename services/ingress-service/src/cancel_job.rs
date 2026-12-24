@@ -24,6 +24,7 @@ impl IngressService {
         self.redis
             .set_cancelled_tombstone(tenant_id, job_id, 86_400)
             .await?;
+        // Invoke optional test/observer cancellation hook if configured.
         if let Some(hook) = &self.cancel_hook {
             hook(tenant_id, job_id);
         }
@@ -51,6 +52,7 @@ impl IngressService {
         let wheel_evicted = self.router.evict_job(shard_id, job_id).await?;
 
         // Phase 3: Emit Cancelled lifecycle event for Control Plane & cooperative workers
+        // Construct a minimal envelope for the terminal Cancelled event and publish to Kafka.
         let dummy_env = TaskExecutionEnvelope {
             job_id: job_id.to_string(),
             tenant_id: tenant_id.to_string(),

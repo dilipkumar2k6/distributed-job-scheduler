@@ -76,6 +76,7 @@ impl FlowControlController {
     /// Synchronizes the controller with the consumer's current partition assignment,
     /// pruning any revoked partitions so stale pause reasons do not leak across rebalances.
     pub fn set_assigned(&mut self, partitions: impl IntoIterator<Item = TopicPartition>) {
+        // Replace active assignment and prune revoked partitions so stale pause state cannot leak.
         self.assigned = partitions.into_iter().collect();
         self.active_reasons
             .retain(|tp, _| self.assigned.contains(tp));
@@ -84,6 +85,7 @@ impl FlowControlController {
 
     /// Sets or clears a partition-scoped pause reason (e.g., `DedicatedTenantSaturated` or `OffsetSkewGuard`).
     pub fn set_partition_reason(&mut self, tp: &TopicPartition, reason: PauseReason, active: bool) {
+        // Ignore updates for partitions not currently owned by this consumer instance.
         if !self.assigned.contains(tp) {
             return;
         }
@@ -112,6 +114,7 @@ impl FlowControlController {
             self.rss_paused = false;
         }
 
+        // 3. Reconcile global pause flags into each partition's reason set and emit minimal pause/resume diffs.
         let mut delta = FlowControlDelta::default();
         for tp in &self.assigned {
             let set = self.active_reasons.entry(tp.clone()).or_default();

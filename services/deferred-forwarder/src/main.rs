@@ -45,6 +45,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Initialize structured tracing, parse CLI/env config, and resolve tier topic/group names.
     init_tracing();
     let args = Args::parse();
     let profile = args.tier.defaults();
@@ -53,6 +54,7 @@ async fn main() -> Result<()> {
 
     info!(%deferred_topic, %group_id, az = %args.availability_zone, "starting stateless deferred-forwarder");
 
+    // Start background Prometheus metrics HTTP server.
     let metrics = Arc::new(WorkerMetrics::new()?);
     let m_srv = metrics.clone();
     tokio::spawn(async move {
@@ -87,6 +89,7 @@ async fn main() -> Result<()> {
                 break;
             }
             Some(res) = stream.next() => {
+                // Unwrap Kafka message and skip empty tombstones.
                 let msg = match res {
                     Ok(m) => m,
                     Err(e) => {
@@ -99,6 +102,7 @@ async fn main() -> Result<()> {
                     continue;
                 };
 
+                // Extract UTF-8 Kafka headers to parse maturity timestamp and hop count.
                 let mut hdr_map = HashMap::new();
                 if let Some(hdrs) = msg.headers() {
                     for i in 0..hdrs.count() {

@@ -182,6 +182,7 @@ impl TenantCircuitBreaker {
 
     /// Deterministic time-injected variant of [`Self::allow`] for unit testing.
     pub fn allow_at(&self, tenant_id: &str, now: Instant) -> bool {
+        // Lazily initialize per-tenant breaker state and evaluate admission under its lock.
         let entry = self
             .breakers
             .entry(tenant_id.to_string())
@@ -198,6 +199,7 @@ impl TenantCircuitBreaker {
 
     /// Deterministic time-injected variant of [`Self::record`] for unit testing.
     pub fn record_at(&self, tenant_id: &str, now: Instant, succeeded: bool) {
+        // Lazily initialize per-tenant breaker state and record the execution outcome.
         let entry = self
             .breakers
             .entry(tenant_id.to_string())

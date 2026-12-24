@@ -39,6 +39,7 @@ pub struct SinglePartitionTracker {
 impl SinglePartitionTracker {
     /// Records that `offset` has been polled and dispatched for async execution.
     pub fn mark_in_flight(&mut self, offset: i64) {
+        // Anchor `base_offset` on the first polled offset and advance the high-water mark.
         if self.base_offset.is_none() {
             self.base_offset = Some(offset);
         }
@@ -47,6 +48,7 @@ impl SinglePartitionTracker {
 
     /// Marks `offset` as durably handled and advances `base_offset` across all contiguous completions.
     pub fn mark_completed(&mut self, offset: i64) {
+        // Record the completed offset (seeding `base_offset` if called out-of-band).
         if self.base_offset.is_none() {
             self.base_offset = Some(offset);
         }

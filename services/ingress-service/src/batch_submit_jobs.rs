@@ -18,32 +18,27 @@ use std::collections::HashMap;
 
 impl IngressService {
 
-    /// Public external `BatchSubmitJobs` entrypoint (`/v1/jobs/batchSubmit`).
+    /// Public HTTP `BatchSubmitJobs` entrypoint (`POST /v1/jobs/batchSubmit`).
     ///
-    /// Security & Sovereignty Invariant: External clients are **never** allowed to choose their own
-    /// `job_id`, spoof `parent_job_id` / `is_recurring`, or override `data_residency`. Stripping
-    /// these internal-only fields guarantees every regular job receives a server-minted **UUIDv7**
-    /// and that `tenant_policies` remains the sole source of truth for Data Sovereignty fencing.
+    /// Security & Sovereignty Invariant: Strips `data_residency` unconditionally so
+    /// `tenant_policies` remains the sole authoritative source of truth for Data Sovereignty
+    /// fencing. `job_id` is not accepted on `SubmitJobItem` at all—it is always minted server-side.
     pub async fn submit_public_batch(
         &self,
         mut items: Vec<SubmitJobItem>,
         now_ms: i64,
     ) -> Result<Vec<SubmitJobResult>> {
+        // Strip client-supplied data_residency so tenants cannot downgrade their own sovereignty fence.
         for item in &mut items {
-            item.job_id = None;
-            item.parent_job_id = None;
-            item.is_recurring = false;
             item.data_residency = None;
         }
         self.submit_batch(items, now_ms).await
     }
 
-    /// Internal `BatchSubmitJobs` entrypoint: validates, clamps tier, checks edge idempotency,
-    /// offloads >2KB payloads via Claim-Check, routes across Bands 1–4, and emits `SUBMITTED`
-    /// lifecycle events.
-    ///
-    /// Preserves `item.job_id` when supplied by internal `recurring-engine` (deterministic UUIDv5);
-    /// mints a server-side UUIDv7 when `item.job_id` is `None`.
+    /// Core `BatchSubmitJobs` entrypoint: validates sovereignty, mints server-side `job_id`
+    /// (`UUIDv7` for regular jobs; deterministic `UUIDv5` for recurring jobs), checks edge
+    /// idempotency, clamps tier, offloads >2KB payloads via Claim-Check, routes across Bands 1–4,
+    /// and emits `SUBMITTED` lifecycle events.
     pub async fn submit_batch(
         &self,
         items: Vec<SubmitJobItem>,
@@ -72,11 +67,17 @@ impl IngressService {
                 ));
             }
 
-            // Atomic edge idempotency claim (24h TTL): SETNX-equivalent in regional edge Redis
-            // ensures concurrent duplicate retries across ingress pods converge on the same job_id.
-            let candidate_job_id = item
-                .job_id
-                .unwrap_or_else(TaskExecutionEnvelope::mint_job_id);
+            // Server-side `job_id` minting + atomic edge idempotency claim (24h TTL):
+            // - Regular jobs: time-ordered UUIDv7 (`job_<uuidv7>`).
+            // - Recurring child jobs: deterministic UUIDv5 (`job_rec_<uuidv5>`) derived from
+            //   `(parent_job_id, scheduled_epoch_ms)` so long-horizon reconciler retries remain
+            //   idempotent at ScyllaDB's primary key even past Edge Redis TTL.
+            let candidate_job_id = match (item.is_recurring, item.parent_job_id.as_deref()) {
+                (true, Some(parent_id)) => {
+                    TaskExecutionEnvelope::mint_recurring_job_id(parent_id, item.scheduled_epoch_ms)
+                }
+                _ => TaskExecutionEnvelope::mint_job_id(),
+            };
             let (job_id, deduplicated) = self
                 .edge_store
                 .claim_or_get_idempotency(
@@ -266,6 +267,7 @@ impl IngressService {
                 )
                 .await?;
 
+            // Record per-item submission outcome for the batch response.
             results.push(SubmitJobResult {
                 job_id,
                 virtual_shard_id,
@@ -322,9 +324,8 @@ mod tests {
         )
     }
 
-    fn mk_item(job_id: Option<&str>, idemp: &str, scheduled_epoch_ms: i64) -> SubmitJobItem {
+    fn mk_item(parent_job_id: Option<&str>, idemp: &str, scheduled_epoch_ms: i64) -> SubmitJobItem {
         SubmitJobItem {
-            job_id: job_id.map(ToString::to_string),
             tenant_id: "acme".to_string(),
             idempotency_key: idemp.to_string(),
             requested_tier: PriorityTier::Tier0,
@@ -343,48 +344,49 @@ mod tests {
             },
             payload_bytes: b"{}".to_vec(),
             retry_policy: RetryPolicy::default(),
-            is_recurring: job_id.is_some(),
-            parent_job_id: job_id.map(|_| "sched_parent_1".to_string()),
+            is_recurring: parent_job_id.is_some(),
+            parent_job_id: parent_job_id.map(ToString::to_string),
             data_residency: None,
         }
     }
 
     #[tokio::test]
-    async fn public_batch_strips_client_job_id_and_mints_server_uuidv7() {
+    async fn regular_batch_mints_server_uuidv7_and_deduplicates_via_idempotency_key() {
         let ingress = mk_ingress();
         let now_ms = 1_700_000_000_000;
-        let spoofed = mk_item(Some("attacker-custom-id-123"), "idem-pub-1", now_ms + 200);
+        let item = mk_item(None, "idem-pub-1", now_ms + 200);
 
-        let res = ingress
-            .submit_public_batch(vec![spoofed], now_ms)
+        let res1 = ingress
+            .submit_public_batch(vec![item.clone()], now_ms)
             .await
             .unwrap();
-        assert_eq!(res.len(), 1);
-        assert_ne!(
-            res[0].job_id, "attacker-custom-id-123",
-            "public API must never accept a client-supplied job_id"
-        );
-        assert!(
-            res[0].job_id.starts_with("job_"),
-            "regular jobs must receive a server-minted UUIDv7 job_id"
-        );
+        let res2 = ingress
+            .submit_public_batch(vec![item], now_ms)
+            .await
+            .unwrap();
+        assert_eq!(res1.len(), 1);
+        assert!(res1[0].job_id.starts_with("job_"));
+        assert!(!res1[0].deduplicated);
+        assert!(res2[0].deduplicated);
+        assert_eq!(res1[0].job_id, res2[0].job_id);
     }
 
     #[tokio::test]
-    async fn internal_batch_preserves_recurring_deterministic_uuidv5() {
+    async fn recurring_batch_derives_deterministic_server_side_uuidv5() {
         let ingress = mk_ingress();
         let now_ms = 1_700_000_000_000;
-        let deterministic_child = "job_550e8400-e29b-51d4-a716-446655440000";
-        let recurring_item = mk_item(Some(deterministic_child), "sched_1#1700000000200", now_ms + 200);
+        let target_ms = now_ms + 200;
+        let recurring_item = mk_item(Some("sched_parent_1"), "rec:sched_parent_1:1700000000200", target_ms);
 
         let res = ingress
-            .submit_batch(vec![recurring_item], now_ms)
+            .submit_public_batch(vec![recurring_item], now_ms)
             .await
             .unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(
-            res[0].job_id, deterministic_child,
-            "internal recurring-engine submission must preserve deterministic UUIDv5 child job_id"
+            res[0].job_id,
+            TaskExecutionEnvelope::mint_recurring_job_id("sched_parent_1", target_ms),
+            "recurring submission must derive deterministic server-side UUIDv5 child job_id"
         );
     }
 

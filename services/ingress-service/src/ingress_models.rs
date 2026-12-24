@@ -26,6 +26,7 @@ impl HorizonBand {
     /// - `10s..30m` (`1_800_000ms`): Band 3 — persisted in ScyllaDB (`ACTIVE_PUSH`) + pushed to RAM wheel.
     /// - `> 30m`: Band 4 — stored cold in ScyllaDB (`COLD_SCAN`) only until `T - 30m`.
     pub fn classify(scheduled_epoch_ms: i64, now_ms: i64) -> Self {
+        // Partition execution lead time (delta) into Bands 1 (<=1s), 2 (<=10s), 3 (<=30m), or 4 (>30m).
         let delta = scheduled_epoch_ms - now_ms;
         if delta <= 1_000 {
             Self::Band1Immediate
@@ -57,27 +58,20 @@ impl Default for TenantQuotaPolicy {
     }
 }
 
-/// Incoming job specification within a `BatchSubmitJobs` request.
+/// Incoming job specification within a `BatchSubmitJobs` request (`POST /v1/jobs/batchSubmit`).
 ///
-/// ## `job_id` Semantics (Regular vs. Recurring Jobs)
-/// - **Regular (one-off) jobs**: External callers **must NOT** choose `job_id`. The public
-///   `/v1/jobs/batchSubmit` handler calls `IngressService::submit_public_batch`, which strips
-///   any client-supplied `job_id`/`parent_job_id` so the backend always mints a server-side
-///   **UUIDv7** (`TaskExecutionEnvelope::mint_job_id`). External callers deduplicate retries via
-///   `idempotency_key` only.
-/// - **Recurring child jobs**: Only the internal `recurring-engine` supplies `job_id: Some(...)`
-///   via the cluster-internal submission path (`/internal/v1/jobs/batchSubmit` or direct
-///   `IngressService::submit_batch`), passing a deterministic **UUIDv5** (RFC 9562 SHA-1 hash of
-///   `recurring_job_id:next_run_epoch_ms`; see `recurring_engine::cron::deterministic_child_job_id`).
-///   Unlike random UUIDv7, UUIDv5 guarantees that concurrent projection pods or stall reconcilers
-///   converge on the exact same 128-bit `job_id`—providing 4-layer deduplication across Edge Redis,
-///   ScyllaDB `PRIMARY KEY`, Timing Wheel, and Worker Redis even if Edge Redis misses.
+/// ## Unified Server-Side `job_id` Generation
+/// **No caller — external or internal — ever supplies `job_id`.** All callers deduplicate retries
+/// via `idempotency_key` against Edge Redis (`SET NX`), and `ingress-service` always owns `job_id`
+/// minting:
+/// - **Regular (one-off) jobs**: `ingress-service` mints a time-ordered **UUIDv7**
+///   (`TaskExecutionEnvelope::mint_job_id`).
+/// - **Recurring child jobs (`is_recurring == true` with `parent_job_id`)**: `ingress-service`
+///   deterministically derives **UUIDv5** (`TaskExecutionEnvelope::mint_recurring_job_id`) from
+///   `(parent_job_id, scheduled_epoch_ms)` so long-horizon reconciler retries (e.g., 30 days later
+///   after Edge Redis TTL expiry) still collapse onto the exact same ScyllaDB `PRIMARY KEY`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmitJobItem {
-    /// Internal-only deterministic `job_id` (UUIDv5) supplied exclusively by `recurring-engine`.
-    /// Stripped unconditionally by `IngressService::submit_public_batch` for external requests.
-    #[serde(default)]
-    pub job_id: Option<String>,
     pub tenant_id: String,
     pub idempotency_key: String,
     pub requested_tier: PriorityTier,
@@ -91,24 +85,15 @@ pub struct SubmitJobItem {
     pub retry_policy: RetryPolicy,
     #[serde(default)]
     pub is_recurring: bool,
-    /// Internal-only parent schedule ID supplied by `recurring-engine` for baton-pass projection.
-    /// Stripped unconditionally by `IngressService::submit_public_batch` for external requests.
+    /// Optional parent schedule ID supplied by `recurring-engine` for baton-pass lineage
+    /// and deterministic server-side UUIDv5 `job_id` derivation.
     #[serde(default)]
     pub parent_job_id: Option<String>,
     /// Internal-only data-residency tag (`Us`, `Eu`, `Global`) for hard sovereignty fencing.
     ///
-    /// ## Why external clients cannot set this (Option A — Tenant Policy Is Sole Source of Truth)
-    /// - **Public API (`/v1/jobs/batchSubmit` → `IngressService::submit_public_batch`)**:
-    ///   Stripped unconditionally (`item.data_residency = None`). An untrusted external caller must
-    ///   never be allowed to supply `data_residency`, otherwise an EU-regulated tenant could send
-    ///   `"data_residency": "Global"` to a US region and bypass its own GDPR fence. Instead, the
-    ///   authoritative jurisdiction is always discovered from `IngressService::tenant_policies`
-    ///   (synced from Control Plane / verified JWT `home_region` claim at tenant onboarding).
-    /// - **Internal callers (`/internal/v1/jobs/batchSubmit` → `IngressService::submit_batch`)**:
-    ///   Preserved only for trusted cluster-internal services (e.g., `recurring-engine` propagating
-    ///   the parent schedule's residency or internal tests).
-    /// - **Enforcement**: Validated against `self.local_region` **before** any Redis, S3, ScyllaDB,
-    ///   or Kafka write; mismatches fail closed with `SOVEREIGNTY_VIOLATION` (HTTP `451`).
+    /// - **HTTP API (`POST /v1/jobs/batchSubmit`)**: Stripped unconditionally (`data_residency = None`)
+    ///   so `IngressService::tenant_policies` remains the sole authoritative source of truth.
+    /// - **In-process tests**: May set `Some(...)` directly when calling `IngressService::submit_batch`.
     #[serde(default)]
     pub data_residency: Option<DataResidency>,
 }

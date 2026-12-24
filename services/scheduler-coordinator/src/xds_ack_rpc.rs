@@ -1,32 +1,34 @@
-//! `POST /xds/ack` RPC handler (`:18000`).
+//! gRPC `XdsInspectionService/RecordAck` RPC handler (`:18000`).
 //!
-//! Records per-Envoy ACK versions or NACK rollback versions for config convergence safety.
+//! **Invoked by**: Envoy xDS config-convergence agents and integration test harnesses
+//! reporting ACKed xDS versions or NACK rollback reasons to `XdsControlPlane`.
 
 use crate::coordinator::SchedulerCoordinator;
-use axum::{extract::State, Json};
-use serde::Deserialize;
-use serde_json::{json, Value};
+use proto_gen::scheduler::v1 as pb;
 use std::sync::Arc;
+use tonic::{Request, Response, Status};
 
-/// Request body sent by Envoy proxies to ACK or NACK a pushed xDS version.
-#[derive(Deserialize)]
-pub struct XdsAckBody {
-    pub envoy_id: String,
-    pub version: u64,
-    #[serde(default)]
-    pub nack_reason: Option<String>,
-}
-
-/// Handles `POST /xds/ack`.
+/// Handles `scheduler.v1.XdsInspectionService/RecordAck`.
 pub async fn handle(
-    State(coord): State<Arc<SchedulerCoordinator>>,
-    Json(body): Json<XdsAckBody>,
-) -> Json<Value> {
-    if let Some(reason) = body.nack_reason {
-        let rollback = coord.xds.handle_nack(&body.envoy_id, body.version, &reason);
-        Json(json!({ "status": "nack_recorded", "rollback_version": rollback }))
+    coord: &Arc<SchedulerCoordinator>,
+    request: Request<pb::RecordXdsAckRequest>,
+) -> Result<Response<pb::RecordXdsAckResponse>, Status> {
+    let body = request.into_inner();
+    if !body.nack_reason.is_empty() {
+        let rollback = coord
+            .xds
+            .handle_nack(&body.envoy_id, body.version, &body.nack_reason);
+        Ok(Response::new(pb::RecordXdsAckResponse {
+            status: "nack_recorded".to_string(),
+            version: body.version,
+            rollback_version: rollback,
+        }))
     } else {
         coord.xds.handle_ack(&body.envoy_id, body.version);
-        Json(json!({ "status": "acked", "version": body.version }))
+        Ok(Response::new(pb::RecordXdsAckResponse {
+            status: "acked".to_string(),
+            version: body.version,
+            rollback_version: 0,
+        }))
     }
 }

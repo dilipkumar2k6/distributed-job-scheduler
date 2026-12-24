@@ -1,12 +1,12 @@
 name: distributed-job-scheduler
 
 services:
-  control-plane:
+  ops-dashboard:
     build:
       context: .
-      target: control-plane
-    image: control-plane:local
-    container_name: scheduler-control-plane
+      target: ops-dashboard
+    image: ops-dashboard:local
+    container_name: scheduler-ops-dashboard
     restart: unless-stopped
     ports:
       - "8090:8090"
@@ -20,7 +20,7 @@ services:
     container_name: scheduler-ingress-service
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "50050:50050"
       - "9095:9095"
 
   recurring-engine:
@@ -31,7 +31,7 @@ services:
     container_name: scheduler-recurring-engine
     restart: unless-stopped
     ports:
-      - "8082:8082"
+      - "50053:50053"
       - "9096:9096"
 
   scheduler-coordinator:

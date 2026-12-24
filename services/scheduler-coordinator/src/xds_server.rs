@@ -79,6 +79,7 @@ impl XdsControlPlane {
         for entry in &entries {
             st.routes.insert(entry.virtual_shard_id, entry.clone());
         }
+        // Broadcast the incremental delta to all connected Envoy subscribers.
         let delta = XdsDelta {
             version: st.version,
             nonce: format!("nonce-{}", st.version),
@@ -131,8 +132,7 @@ impl XdsControlPlane {
     /// Envoy NACK handler: retains last-known-good `acked_version` (never corrupts Envoy routing)
     /// and returns the rollback version Envoy remains pinned to.
     pub fn handle_nack(&self, envoy_id: &str, _rejected_version: u64, _reason: &str) -> u64 {
-        // Bump version monotonically under the write lock so every delta has a unique
-        // nonce and subscribers observe route updates in strict causal order.
+        // Increment NACK telemetry and return the last-known-good ACKed version for rollback safety.
         let mut st = self.inner.write();
         st.nack_count += 1;
         *st.acked_versions.get(envoy_id).unwrap_or(&0)
@@ -179,10 +179,13 @@ impl XdsControlPlane {
     /// the upstream request so `scheduler-node` enforces monotonic fencing without Ingress knowing
     /// pod topology.
     pub fn envoy_rds_v3_response(&self) -> serde_json::Value {
+        // Read-lock the routing table once to emit a consistent version/nonce and route list.
         let st = self.inner.read();
         let version = st.version.to_string();
         let nonce = format!("rds-nonce-{}", st.version);
 
+        // Build one exact-match `x-virtual-shard-id` route per shard, targeting its owning
+        // CDS cluster and injecting `x-shard-fencing-token` for upstream monotonic fencing.
         let routes: Vec<serde_json::Value> = st
             .routes
             .values()
@@ -217,6 +220,7 @@ impl XdsControlPlane {
             })
             .collect();
 
+        // Wrap the shard routes in a standard Envoy v3 RDS `RouteConfiguration` DiscoveryResponse.
         serde_json::json!({
             "version_info": version,
             "nonce": nonce,
@@ -242,6 +246,7 @@ impl XdsControlPlane {
     /// Produces one `STRICT_DNS` Envoy `Cluster` per unique owning `scheduler-node` pod so Envoy
     /// maintains warm HTTP/2 connection pools to every active `scheduler-node` (`:50051`).
     pub fn envoy_cds_v3_response(&self) -> serde_json::Value {
+        // Read-lock the routing table and deduplicate unique owning scheduler-node endpoints.
         let st = self.inner.read();
         let version = st.version.to_string();
         let nonce = format!("cds-nonce-{}", st.version);
@@ -253,6 +258,7 @@ impl XdsControlPlane {
                 .or_insert_with(|| entry.grpc_endpoint.clone());
         }
 
+        // Emit one STRICT_DNS Envoy Cluster per unique scheduler-node host:port (defaulting to :50051).
         let resources: Vec<serde_json::Value> = unique_nodes
             .into_iter()
             .map(|(owner_node_id, endpoint)| {
@@ -290,6 +296,7 @@ impl XdsControlPlane {
             })
             .collect();
 
+        // Wrap the cluster list in a standard Envoy v3 CDS DiscoveryResponse.
         serde_json::json!({
             "version_info": version,
             "nonce": nonce,

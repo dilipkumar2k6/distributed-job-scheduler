@@ -39,6 +39,8 @@ message SubmitJobItem {
   ExecutionTarget execution_target = 6;      // Self-describing downstream endpoint & protocol invoked by the universal worker
   PayloadDescriptor payload_descriptor = 7;  // Inline payload (<= 2KB) or regional S3/GCS Claim-Check URI (> 2KB)
   RetryPolicy retry_policy = 8;              // Exponential backoff + jitter retry bounds on transient failures
+  bool is_recurring = 9;                     // True for child jobs projected by recurring-engine
+  string parent_job_id = 10;                 // Parent schedule_id for deterministic server-side UUIDv5 derivation
 }
 
 // Vectorized batch submission request for a single tenant (reduces RPC & network overhead at 1.5M QPS).
@@ -53,6 +55,11 @@ message SubmitJobResult {
   string idempotency_key = 2; // Echoes client idempotency_key for correlating batch responses
   bool deduplicated = 3;      // True if an identical (tenant_id, idempotency_key) was already accepted
   string error = 4;           // Empty on success; validation or quota rejection reason on failure
+  uint32 virtual_shard_id = 5;
+  PriorityTier assigned_tier = 6;
+  bool clamped = 7;
+  string band = 8;
+  string claim_check_uri = 9;
 }
 
 // Response summarizing a vectorized BatchSubmitJobs call.
@@ -84,6 +91,10 @@ message CancelJobRequest {
 message CancelJobResponse {
   string job_id = 1;  // Cancelled job identifier
   bool cancelled = 2; // True once Phase 1 Redis tombstone & durable cancellation are committed
+  bool phase1_redis_tombstoned = 3;
+  bool phase2_scylla_cancelled = 4;
+  bool phase2_wheel_evicted = 5;
+  bool phase3_lifecycle_emitted = 6;
 }
 
 // Operator/tenant request to replay dead-lettered jobs grouped by error_fingerprint.

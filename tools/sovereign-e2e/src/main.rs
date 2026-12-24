@@ -12,7 +12,7 @@ use suites::{
     e2e_1_five_region_health_and_sovereignty, e2e_2_envoy_v3_xds_shard_router,
     e2e_3_four_band_storage_hops_claim_check_security_and_dedup, e2e_4_four_phase_cancellation,
     e2e_5_recurring_engine_uuidv5_and_persistence,
-    e2e_6_control_plane_apis_and_regional_isolation, e2e_7_sovereign_regional_failover_check,
+    e2e_6_ops_dashboard_apis_and_regional_isolation, e2e_7_sovereign_regional_failover_check,
     E2eContext,
 };
 use topology::SovereignTopology;
@@ -76,11 +76,10 @@ async fn main() -> Result<()> {
         e2e_5_recurring_engine_uuidv5_and_persistence(&ctx).await?;
     }
     if should_run("e2e6") {
-        e2e_6_control_plane_apis_and_regional_isolation(&ctx).await?;
+        e2e_6_ops_dashboard_apis_and_regional_isolation(&ctx).await?;
     }
     if args.chaos || should_run("e2e7") && !filter.is_empty() {
-        e2e_7_sovereign_regional_failover_check(&ctx, "us", "US").await?;
-        e2e_7_sovereign_regional_failover_check(&ctx, "eu", "EU").await?;
+        e2e_7_sovereign_regional_failover_check(&ctx).await?;
     }
 
     info!("ALL LIVE 5-REGION SOVEREIGN E2E SUITES PASSED!");

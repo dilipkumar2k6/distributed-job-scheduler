@@ -83,6 +83,7 @@ impl TaskExecutor {
         _permit: ConcurrencyPermit,
         shutdown_cancel: CancellationToken,
     ) {
+        // Record end-to-end scheduling latency from scheduled_epoch_ms to worker pickup.
         let tier_slug = self.tier.as_slug();
         let e2e_ms = (now_epoch_ms() - env.scheduled_epoch_ms).max(0) as f64;
         self.metrics
@@ -113,6 +114,7 @@ impl TaskExecutor {
 
         let fencing_token = match preflight {
             PreflightOutcome::SkipCancelled => {
+                // Job was cancelled before execution: emit Cancelled lifecycle event and stop.
                 self.metrics
                     .redis_preflight_outcome_total
                     .with_label_values(&[tier_slug, "cancelled"])
@@ -122,6 +124,7 @@ impl TaskExecutor {
                 return;
             }
             PreflightOutcome::SkipDuplicate => {
+                // Terminal idempotency key already present: drop duplicate delivery.
                 self.metrics
                     .redis_preflight_outcome_total
                     .with_label_values(&[tier_slug, "duplicate"])
@@ -130,6 +133,7 @@ impl TaskExecutor {
                 return;
             }
             PreflightOutcome::LeaseContention => {
+                // Another worker holds the active lease: deflect to .deferred for retry.
                 self.metrics
                     .redis_preflight_outcome_total
                     .with_label_values(&[tier_slug, "contention"])
@@ -143,6 +147,7 @@ impl TaskExecutor {
                 return;
             }
             PreflightOutcome::Acquired { fencing_token } => {
+                // Lease acquired with monotonic fencing token; proceed to execution.
                 self.metrics
                     .redis_preflight_outcome_total
                     .with_label_values(&[tier_slug, "acquired"])
@@ -197,6 +202,7 @@ impl TaskExecutor {
         let payload = match self.payload_resolver.resolve(&env.payload_descriptor).await {
             Ok(p) => p,
             Err(e) => {
+                // On claim-check resolution failure, stop heartbeats and dead-letter the task.
                 hb_done.cancel();
                 let _ = hb_handle.await;
                 let fp = compute_error_fingerprint("CLAIM_CHECK_ERROR", &e.to_string());
@@ -209,12 +215,14 @@ impl TaskExecutor {
         // 4. Invoke pluggable execution adapter
         let outcome = self.adapter.execute(&env, payload, exec_cancel.clone()).await;
 
+        // Stop background heartbeat task now that adapter execution has finished.
         hb_done.cancel();
         let _ = hb_handle.await;
 
         // 5. Handle outcome + zombie-safe Redis finalization (zero ScyllaDB writes)
         match outcome {
             ExecutionOutcome::Success => {
+                // Record success in circuit breaker and CAS-finalize COMPLETED state in Redis.
                 self.circuit_breaker.record(&env.tenant_id, true);
                 match self
                     .lease_store
@@ -253,6 +261,7 @@ impl TaskExecutor {
                 self.circuit_breaker.record(&env.tenant_id, false);
 
                 if env.retry_count + 1 >= env.retry_policy.max_attempts {
+                    // Exhausted max attempts: route directly to DLQ.
                     let fp = compute_error_fingerprint("MAX_RETRIES_EXCEEDED", &reason);
                     self.route_to_dlq(&env, fencing_token, &fp, &reason).await;
                 } else {
@@ -287,6 +296,7 @@ impl TaskExecutor {
                         )
                         .await;
                     } else if let Some(ref url) = self.ingress_resubmit_url {
+                        // Re-submit long backoffs (>10s) to Ingress/ScyllaDB, falling back to .deferred on error.
                         env.scheduled_epoch_ms = now_epoch_ms() + backoff_ms as i64;
                         if let Err(e) = self.http_client.post(url).json(&env).send().await {
                             warn!(job_id = %env.job_id, error = %e, "BatchSubmitJobs retry failed; falling back to .deferred");
@@ -317,6 +327,7 @@ impl TaskExecutor {
         delay_ms: u64,
         reason: DeferReason,
     ) {
+        // Stamp maturity timestamp, incremented hop counter, and deflection reason headers.
         let deliver_after = now_epoch_ms() + delay_ms as i64;
         let mut headers = HashMap::new();
         headers.insert(
@@ -328,6 +339,7 @@ impl TaskExecutor {
             HEADER_DEFER_REASON.to_string(),
             reason.as_str().to_string(),
         );
+        // Serialize envelope and produce onto the tier's .deferred Kafka topic.
         if let Ok(bytes) = serde_json::to_vec(env) {
             if let Err(e) = self
                 .producer
@@ -348,6 +360,7 @@ impl TaskExecutor {
         fingerprint: &str,
         error_msg: &str,
     ) {
+        // CAS-finalize DEAD_LETTERED terminal state in Redis using the active fencing token.
         let _ = self
             .lease_store
             .finalize_terminal_cas(
@@ -361,6 +374,7 @@ impl TaskExecutor {
             )
             .await;
 
+        // Attach error fingerprint header and publish envelope to the tier DLQ topic.
         let mut headers = HashMap::new();
         headers.insert(HEADER_ERROR_FINGERPRINT.to_string(), fingerprint.to_string());
         if let Ok(bytes) = serde_json::to_vec(env) {
@@ -369,6 +383,7 @@ impl TaskExecutor {
                 .send(&self.tier.dlq_topic(), &env.job_id, &bytes, &headers)
                 .await;
         }
+        // Increment DLQ counter metric and emit terminal DeadLettered lifecycle event.
         self.metrics
             .dlq_routed_total
             .with_label_values(&[self.tier.as_slug(), &env.tenant_id, fingerprint])
@@ -393,6 +408,7 @@ impl TaskExecutor {
         error_fingerprint: Option<String>,
         error_message: Option<String>,
     ) {
+        // Build LifecycleEvent and publish asynchronously to jobs.events.lifecycle.
         let event = LifecycleEvent::new(
             env,
             state,

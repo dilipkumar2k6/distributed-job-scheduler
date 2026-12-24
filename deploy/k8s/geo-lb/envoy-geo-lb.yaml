@@ -33,23 +33,23 @@ data:
                         - name: global_scheduler
                           domains: ["*"]
                           routes:
-                            # EU Sovereign Ingress -> europe-west1 (p0) <-> europe-east1 (p1) ONLY
+                            # EU Sovereign Ingress gRPC -> europe-west1 (p0) <-> europe-east1 (p1) ONLY
                             - match:
-                                prefix: "/v1/jobs"
+                                prefix: "/scheduler.v1.JobSchedulerService/"
                                 headers:
                                   - name: "x-client-jurisdiction"
                                     exact_match: "eu"
                               route:
                                 cluster: ingress_eu_sovereign
-                                retry_policy: { retry_on: "5xx,connect-failure,reset", num_retries: 2 }
+                                retry_policy: { retry_on: "5xx,connect-failure,reset,unavailable", num_retries: 2 }
                               response_headers_to_add:
                                 - header: { key: "x-sovereign-jurisdiction", value: "EU" }
-                            # US Sovereign Ingress -> us-east1 (p0) <-> us-central1 (p1) <-> us-west1 (p2) ONLY
+                            # US Sovereign Ingress gRPC -> us-east1 (p0) <-> us-central1 (p1) <-> us-west1 (p2) ONLY
                             - match:
-                                prefix: "/v1/jobs"
+                                prefix: "/scheduler.v1.JobSchedulerService/"
                               route:
                                 cluster: ingress_us_sovereign
-                                retry_policy: { retry_on: "5xx,connect-failure,reset", num_retries: 2 }
+                                retry_policy: { retry_on: "5xx,connect-failure,reset,unavailable", num_retries: 2 }
                               response_headers_to_add:
                                 - header: { key: "x-sovereign-jurisdiction", value: "US" }
                             # EU Sovereign Control Plane -> europe-west1 (p0) <-> europe-east1 (p1) ONLY
@@ -59,7 +59,7 @@ data:
                                   - name: "x-client-jurisdiction"
                                     exact_match: "eu"
                               route:
-                                cluster: control_plane_eu_sovereign
+                                cluster: ops_dashboard_eu_sovereign
                                 retry_policy: { retry_on: "5xx,connect-failure,reset", num_retries: 2 }
                               response_headers_to_add:
                                 - header: { key: "x-sovereign-jurisdiction", value: "EU" }
@@ -67,7 +67,7 @@ data:
                             - match:
                                 prefix: "/"
                               route:
-                                cluster: control_plane_us_sovereign
+                                cluster: ops_dashboard_us_sovereign
                                 retry_policy: { retry_on: "5xx,connect-failure,reset", num_retries: 2 }
                               response_headers_to_add:
                                 - header: { key: "x-sovereign-jurisdiction", value: "US" }
@@ -77,73 +77,83 @@ data:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
       clusters:
         # --- US SOVEREIGN POOLS (3 US Regions ONLY: us-east1 -> us-central1 -> us-west1) ---
-        - name: control_plane_us_sovereign
+        - name: ops_dashboard_us_sovereign
           type: STRICT_DNS
           connect_timeout: 1s
           lb_policy: ROUND_ROBIN
           health_checks:
             - { timeout: 1s, interval: 2s, unhealthy_threshold: 2, healthy_threshold: 1, http_health_check: { path: "/healthz" } }
           load_assignment:
-            cluster_name: control_plane_us_sovereign
+            cluster_name: ops_dashboard_us_sovereign
             endpoints:
               - priority: 0
                 lb_endpoints:
-                  - endpoint: { address: { socket_address: { address: control-plane.scheduler-us-east1.svc.cluster.local, port_value: 8090 } } }
+                  - endpoint: { address: { socket_address: { address: ops-dashboard.scheduler-us-east1.svc.cluster.local, port_value: 8090 } } }
               - priority: 1
                 lb_endpoints:
-                  - endpoint: { address: { socket_address: { address: control-plane.scheduler-us-central1.svc.cluster.local, port_value: 8090 } } }
+                  - endpoint: { address: { socket_address: { address: ops-dashboard.scheduler-us-central1.svc.cluster.local, port_value: 8090 } } }
               - priority: 2
                 lb_endpoints:
-                  - endpoint: { address: { socket_address: { address: control-plane.scheduler-us-west1.svc.cluster.local, port_value: 8090 } } }
+                  - endpoint: { address: { socket_address: { address: ops-dashboard.scheduler-us-west1.svc.cluster.local, port_value: 8090 } } }
         - name: ingress_us_sovereign
           type: STRICT_DNS
           connect_timeout: 1s
           lb_policy: ROUND_ROBIN
+          typed_extension_protocol_options:
+            envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+              "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+              explicit_http_config:
+                http2_protocol_options: {}
           health_checks:
-            - { timeout: 1s, interval: 2s, unhealthy_threshold: 2, healthy_threshold: 1, http_health_check: { path: "/healthz" } }
+            - { timeout: 1s, interval: 2s, unhealthy_threshold: 2, healthy_threshold: 1, grpc_health_check: {} }
           load_assignment:
             cluster_name: ingress_us_sovereign
             endpoints:
               - priority: 0
                 lb_endpoints:
-                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-us-east1.svc.cluster.local, port_value: 8080 } } }
+                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-us-east1.svc.cluster.local, port_value: 50050 } } }
               - priority: 1
                 lb_endpoints:
-                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-us-central1.svc.cluster.local, port_value: 8080 } } }
+                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-us-central1.svc.cluster.local, port_value: 50050 } } }
               - priority: 2
                 lb_endpoints:
-                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-us-west1.svc.cluster.local, port_value: 8080 } } }
+                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-us-west1.svc.cluster.local, port_value: 50050 } } }
         # --- EU SOVEREIGN POOLS (2 EU Regions ONLY: europe-west1 -> europe-east1; ZERO US endpoints) ---
-        - name: control_plane_eu_sovereign
+        - name: ops_dashboard_eu_sovereign
           type: STRICT_DNS
           connect_timeout: 1s
           lb_policy: ROUND_ROBIN
           health_checks:
             - { timeout: 1s, interval: 2s, unhealthy_threshold: 2, healthy_threshold: 1, http_health_check: { path: "/healthz" } }
           load_assignment:
-            cluster_name: control_plane_eu_sovereign
+            cluster_name: ops_dashboard_eu_sovereign
             endpoints:
               - priority: 0
                 lb_endpoints:
-                  - endpoint: { address: { socket_address: { address: control-plane.scheduler-eu-west1.svc.cluster.local, port_value: 8090 } } }
+                  - endpoint: { address: { socket_address: { address: ops-dashboard.scheduler-eu-west1.svc.cluster.local, port_value: 8090 } } }
               - priority: 1
                 lb_endpoints:
-                  - endpoint: { address: { socket_address: { address: control-plane.scheduler-eu-east1.svc.cluster.local, port_value: 8090 } } }
+                  - endpoint: { address: { socket_address: { address: ops-dashboard.scheduler-eu-east1.svc.cluster.local, port_value: 8090 } } }
         - name: ingress_eu_sovereign
           type: STRICT_DNS
           connect_timeout: 1s
           lb_policy: ROUND_ROBIN
+          typed_extension_protocol_options:
+            envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+              "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+              explicit_http_config:
+                http2_protocol_options: {}
           health_checks:
-            - { timeout: 1s, interval: 2s, unhealthy_threshold: 2, healthy_threshold: 1, http_health_check: { path: "/healthz" } }
+            - { timeout: 1s, interval: 2s, unhealthy_threshold: 2, healthy_threshold: 1, grpc_health_check: {} }
           load_assignment:
             cluster_name: ingress_eu_sovereign
             endpoints:
               - priority: 0
                 lb_endpoints:
-                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-eu-west1.svc.cluster.local, port_value: 8080 } } }
+                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-eu-west1.svc.cluster.local, port_value: 50050 } } }
               - priority: 1
                 lb_endpoints:
-                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-eu-east1.svc.cluster.local, port_value: 8080 } } }
+                  - endpoint: { address: { socket_address: { address: ingress-service.scheduler-eu-east1.svc.cluster.local, port_value: 50050 } } }
 ---
 apiVersion: apps/v1
 kind: Deployment
