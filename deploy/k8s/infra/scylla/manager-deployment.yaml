@@ -1,0 +1,63 @@
+# Purpose: Regional ScyllaDB Management Plane (ScyllaDB Manager) automating scheduled 3-AZ repairs,
+# sovereign in-region backups to regional S3/MinIO, and health checks via sctool REST API (:5080) & Prometheus (:5090).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scylla-manager
+  namespace: scheduler
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: scylla-manager
+  template:
+    metadata:
+      labels:
+        app: scylla-manager
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "5090"
+    spec:
+      # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
+      nodeSelector:
+        topology.kubernetes.io/jurisdiction: "__JURISDICTION__"
+        topology.kubernetes.io/region: "__REGION__"
+      containers:
+        - name: scylla-manager
+          image: scylladb/scylla-manager:3.4
+          args:
+            - "--config-file=/etc/scylla-manager/scylla-manager.yaml"
+          ports:
+            - name: http-api
+              containerPort: 5080
+            - name: metrics
+              containerPort: 5090
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: 5090
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: 5090
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          volumeMounts:
+            - name: manager-config
+              mountPath: /etc/scylla-manager
+      volumes:
+        - name: manager-config
+          configMap:
+            name: scylla-manager-config
+            items:
+              - key: scylla-manager.yaml
+                path: scylla-manager.yaml

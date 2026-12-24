@@ -1,0 +1,11 @@
+# Purpose: Protect ScyllaDB 3-AZ LOCAL_QUORUM (W=2/R=2) and Paxos LOCAL_SERIAL during voluntary node drains/upgrades.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: scylla-pdb
+  namespace: scheduler
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: scylla

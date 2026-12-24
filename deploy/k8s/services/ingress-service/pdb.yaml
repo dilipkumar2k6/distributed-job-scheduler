@@ -1,0 +1,11 @@
+# Purpose: Keep regional Ingress Service highly available across AZs during node drains.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ingress-service-pdb
+  namespace: scheduler
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: ingress-service

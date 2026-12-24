@@ -1,3 +1,9 @@
+//! Per-tenant sliding-window circuit breaker for noisy-neighbor fault isolation.
+//!
+//! Tracks each tenant independently in a 30-second ring buffer (`Closed` -> `Open` when
+//! error ratio > 50% over >= 20 samples -> `HalfOpen` after 10s cooldown with 5 probes,
+//! recovering to `Closed` at >= 80% probe success).
+
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -10,13 +16,18 @@ const OPEN_COOLDOWN: Duration = Duration::from_secs(10);
 const HALF_OPEN_PROBES: u32 = 5;
 const HALF_OPEN_RECOVERY_RATIO: f64 = 0.80;
 
+/// Finite-state machine state for a single tenant's circuit breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakerState {
+    /// Normal operation: all requests are admitted and outcomes populate the 30s ring buffer.
     Closed,
+    /// Tripped: requests are rejected/deflected until `OPEN_COOLDOWN` (10s) elapses.
     Open,
+    /// Recovery probing: admits up to `HALF_OPEN_PROBES` (5) canary requests to test health.
     HalfOpen,
 }
 
+/// Fixed 1-second slice inside the 30-second sliding-window ring buffer.
 #[derive(Debug, Default, Clone, Copy)]
 struct Bucket {
     sec_epoch: u64,
@@ -64,6 +75,7 @@ impl TenantBreakerInner {
             BreakerState::Open => {
                 if let Some(opened) = self.opened_at {
                     if now.saturating_duration_since(opened) >= OPEN_COOLDOWN {
+                        // Cooldown expired: transition to HalfOpen and admit this caller as probe #1.
                         self.state = BreakerState::HalfOpen;
                         self.half_open_in_flight = 1;
                         self.half_open_successes = 0;
@@ -74,6 +86,8 @@ impl TenantBreakerInner {
                 false
             }
             BreakerState::HalfOpen => {
+                // Cap total probes (in-flight + finished) at `HALF_OPEN_PROBES` so a sudden
+                // burst during recovery cannot flood a still-fragile tenant endpoint.
                 let total_probes =
                     self.half_open_in_flight + self.half_open_successes + self.half_open_failures;
                 if total_probes < HALF_OPEN_PROBES {
@@ -91,6 +105,7 @@ impl TenantBreakerInner {
             BreakerState::Closed => {
                 let sec = self.current_sec(now);
                 let idx = (sec as usize) % WINDOW_SECS;
+                // Overwrite stale ring-buffer slot when time advances past the previous wrap.
                 if self.buckets[idx].sec_epoch != sec {
                     self.buckets[idx] = Bucket {
                         sec_epoch: sec,
@@ -104,7 +119,7 @@ impl TenantBreakerInner {
                     self.buckets[idx].failures += 1;
                 }
 
-                // Evaluate 30s sliding window
+                // Evaluate 30s sliding window, ignoring buckets older than `WINDOW_SECS`.
                 let mut total_ok = 0u64;
                 let mut total_fail = 0u64;
                 for b in &self.buckets {
@@ -114,6 +129,7 @@ impl TenantBreakerInner {
                     }
                 }
                 let samples = total_ok + total_fail;
+                // Require `MIN_SAMPLES` before tripping to avoid false positives on low-QPS tenants.
                 if samples >= MIN_SAMPLES && (total_fail as f64) / (samples as f64) > ERROR_TRIP_RATIO
                 {
                     self.state = BreakerState::Open;
@@ -128,6 +144,8 @@ impl TenantBreakerInner {
                     self.half_open_failures += 1;
                 }
                 let finished = self.half_open_successes + self.half_open_failures;
+                // Decide recovery only after all `HALF_OPEN_PROBES` complete: >= 80% closes
+                // and clears the old failure window; otherwise re-open for another cooldown.
                 if finished >= HALF_OPEN_PROBES {
                     let ratio = (self.half_open_successes as f64) / (finished as f64);
                     if ratio >= HALF_OPEN_RECOVERY_RATIO {
@@ -152,14 +170,17 @@ pub struct TenantCircuitBreaker {
 }
 
 impl TenantCircuitBreaker {
+    /// Creates an empty per-tenant circuit breaker registry.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Returns `true` if a task for `tenant_id` is allowed to execute right now.
     pub fn allow(&self, tenant_id: &str) -> bool {
         self.allow_at(tenant_id, Instant::now())
     }
 
+    /// Deterministic time-injected variant of [`Self::allow`] for unit testing.
     pub fn allow_at(&self, tenant_id: &str, now: Instant) -> bool {
         let entry = self
             .breakers
@@ -170,10 +191,12 @@ impl TenantCircuitBreaker {
         allowed
     }
 
+    /// Records a transient execution outcome (`true` = success, `false` = transient error) for `tenant_id`.
     pub fn record(&self, tenant_id: &str, succeeded: bool) {
         self.record_at(tenant_id, Instant::now(), succeeded);
     }
 
+    /// Deterministic time-injected variant of [`Self::record`] for unit testing.
     pub fn record_at(&self, tenant_id: &str, now: Instant, succeeded: bool) {
         let entry = self
             .breakers
@@ -183,6 +206,7 @@ impl TenantCircuitBreaker {
         entry.lock().record_outcome(now, succeeded);
     }
 
+    /// Returns the current [`BreakerState`] for `tenant_id` (defaults to `Closed` if unseen).
     pub fn state(&self, tenant_id: &str) -> BreakerState {
         self.breakers
             .get(tenant_id)

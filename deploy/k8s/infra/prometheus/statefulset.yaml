@@ -48,22 +48,46 @@ spec:
           image: prom/prometheus:v2.55.1
           args:
             - --config.file=/etc/prometheus-rendered/prometheus.yml
-            - --storage.tsdb.retention.time=24h
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=15d
           ports:
             - name: http
               containerPort: 9090
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "2Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
           readinessProbe:
             httpGet:
               path: /-/ready
               port: 9090
-            initialDelaySeconds: 3
+            initialDelaySeconds: 5
             periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9090
+            initialDelaySeconds: 30
+            periodSeconds: 15
           volumeMounts:
             - name: config-rendered
               mountPath: /etc/prometheus-rendered
+            - name: prometheus-data
+              mountPath: /prometheus
       volumes:
         - name: config-tmpl
           configMap:
             name: prometheus-config
         - name: config-rendered
           emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: prometheus-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 50Gi

@@ -1,3 +1,7 @@
+//! End-to-end integration test suite exercising the full Planet-Scale Distributed Job Scheduler
+//! stack (Coordinator, Delta-xDS, Scheduler Nodes, Ingress, Recurring Engine, Deferred Forwarder,
+//! and Control Plane) across Use Cases UC1 through UC12 using deterministic in-memory backends.
+
 use common_types::{
     compute_error_fingerprint, ExecutionTarget, InvocationType, JobLifecycleState, LifecycleEvent,
     PriorityTier, RetryPolicy, TaskExecutionEnvelope, HEADER_SHARD_FENCING_TOKEN,
@@ -29,6 +33,7 @@ use scylla_kit::{InMemoryShardStore, IngestMode, ShardStore};
 use std::sync::Arc;
 use std::time::Duration;
 
+// Builds a default HTTP webhook target reused across E2E scenarios.
 fn mk_target() -> ExecutionTarget {
     ExecutionTarget {
         invocation_type: InvocationType::HttpWebhook,
@@ -43,6 +48,7 @@ fn mk_target() -> ExecutionTarget {
     }
 }
 
+// Holds all wired services and in-memory infrastructure stores for a single isolated E2E test.
 struct FullStackHarness {
     now_ms: i64,
     store: Arc<InMemoryShardStore>,
@@ -57,6 +63,8 @@ struct FullStackHarness {
     cp: Arc<ControlPlaneService>,
 }
 
+// Boots a deterministic 2-node cluster with a live leader coordinator, Delta-xDS routing table,
+// Ingress (with Phase 1 cancel hook), Recurring Engine, and Control Plane sharing in-memory stores.
 async fn boot_full_stack(total_shards: u32) -> FullStackHarness {
     let now_ms = 1_700_000_000_000_i64;
     let elector = Arc::new(InMemoryLeaderElector::new());
@@ -318,12 +326,19 @@ async fn uc1_four_band_submission_claim_check_clamping_and_dedup() {
     assert_eq!(b1_env.job_id, "job_b1");
     assert_eq!(b1_env.priority_tier, PriorityTier::Tier1);
 
-    // - Band 2 (`job_b2`): Claim-Check S3 object + ScyllaDB ACTIVE_PUSH + Scheduler RAM wheel
+    // - Band 2 (`job_b2`): Complete ScyllaDB bypass (Section 6.1)!
+    //   Claim-Check S3 object + Kafka `jobs.staging.ephemeral` (keyed by virtual_shard_id) + Scheduler RAM wheel
     assert_eq!(h.claim_check.object_count(), 1);
-    let b2_row = h.store.get_scheduled_job("acme", "job_b2").unwrap();
-    assert_eq!(b2_row.ingest_mode, IngestMode::ActivePush);
-    assert_eq!(b2_row.job_status, "SCHEDULED");
-    assert_eq!(b2_row.envelope.payload_descriptor.claim_check_uri.as_deref(), Some(uri.as_str()));
+    assert!(h.store.get_scheduled_job("acme", "job_b2").is_none());
+    let b2_msgs = h.kafka.messages_for_topic("jobs.staging.ephemeral");
+    assert_eq!(b2_msgs.len(), 1);
+    assert_eq!(b2_msgs[0].key, results[1].virtual_shard_id.to_string());
+    let b2_env: TaskExecutionEnvelope = serde_json::from_slice(&b2_msgs[0].payload).unwrap();
+    assert_eq!(b2_env.job_id, "job_b2");
+    assert_eq!(
+        b2_env.payload_descriptor.claim_check_uri.as_deref(),
+        Some(uri.as_str())
+    );
 
     // - Band 3 (`job_b3`): ScyllaDB ACTIVE_PUSH + Scheduler RAM wheel
     let b3_row = h.store.get_scheduled_job("acme", "job_b3").unwrap();
@@ -335,8 +350,8 @@ async fn uc1_four_band_submission_claim_check_clamping_and_dedup() {
     assert_eq!(b4_row.ingest_mode, IngestMode::ColdScan);
     assert_eq!(b4_row.job_status, "SCHEDULED");
 
-    // - Total storage invariants (deduped 5th item added 0 extra rows/messages)
-    assert_eq!(h.store.job_count(), 3);
+    // - Total storage invariants (Bands 1 & 2 bypassed ScyllaDB -> only Band 3 + Band 4 = 2 Scylla rows)
+    assert_eq!(h.store.job_count(), 2);
     assert_eq!(h.node_a.wheel.staged_count() + h.node_b.wheel.staged_count(), 2);
     assert_eq!(h.kafka.messages_for_topic(PriorityTier::lifecycle_topic()).len(), 4);
     assert_eq!(h.cp.analytics().submitted, 4);
@@ -355,7 +370,7 @@ async fn uc2_full_execution_lifecycle_and_control_plane_progress() {
                 tenant_id: "payments".to_string(),
                 idempotency_key: "idem_pay_1".to_string(),
                 requested_tier: PriorityTier::Tier0,
-                scheduled_epoch_ms: h.now_ms + 1_000,
+                scheduled_epoch_ms: h.now_ms + 15_000,
                 deadline_epoch_ms: None,
                 execution_target: mk_target(),
                 payload_bytes: b"{\"amount\":4200}".to_vec(),
@@ -379,8 +394,8 @@ async fn uc2_full_execution_lifecycle_and_control_plane_progress() {
     assert_eq!(h.cp.get_job("job_exec_1").unwrap().current_state, JobLifecycleState::Submitted);
 
     // Hop 2 (Scheduler Node Dispatch -> Kafka + ScyllaDB Paxos LWT Watermark):
-    let _ = h.node_a.tick_dispatch(h.now_ms + 1_500).await.unwrap();
-    let _ = h.node_b.tick_dispatch(h.now_ms + 1_500).await.unwrap();
+    let _ = h.node_a.tick_dispatch(h.now_ms + 15_500).await.unwrap();
+    let _ = h.node_b.tick_dispatch(h.now_ms + 15_500).await.unwrap();
     let _ = h.node_a.dispatcher.flush_watermarks().await.unwrap();
     let _ = h.node_b.dispatcher.flush_watermarks().await.unwrap();
     assert_eq!(h.node_a.wheel.staged_count() + h.node_b.wheel.staged_count(), 0);
@@ -458,7 +473,7 @@ async fn uc3_four_phase_cancellation_prevents_dispatch_and_ghost_execution() {
             tenant_id: "acme".to_string(),
             idempotency_key: "idem_cancel_1".to_string(),
             requested_tier: PriorityTier::Tier0,
-            scheduled_epoch_ms: h.now_ms + 2_000,
+            scheduled_epoch_ms: h.now_ms + 15_000,
             deadline_epoch_ms: None,
             execution_target: mk_target(),
             payload_bytes: vec![],
@@ -524,7 +539,7 @@ async fn uc4_recurring_cron_baton_projection_and_pause() {
             RecurringSchedule {
                 schedule_id: "sched_hourly_billing".to_string(),
                 tenant_id: "billing".to_string(),
-                schedule_expr: "every:10s".to_string(),
+                schedule_expr: "every:15s".to_string(),
                 priority_tier: PriorityTier::Tier1,
                 execution_target: mk_target(),
                 payload_bytes: b"{}".to_vec(),
@@ -544,7 +559,7 @@ async fn uc4_recurring_cron_baton_projection_and_pause() {
         .unwrap();
     assert_eq!(sched.runs_projected, 1);
     assert_eq!(first_proj.len(), 1);
-    let first_fire_ts = h.now_ms + 10_000;
+    let first_fire_ts = h.now_ms + 15_000;
 
     // Hop 1: Verify first recurring child persisted in ScyllaDB (`is_recurring=true`) & staged in RAM
     let first_row = h.store.get_scheduled_job("billing", &first_proj[0].job_id).unwrap();
@@ -769,7 +784,7 @@ async fn uc6_chaos_failover_auto_reroutes_ingress_via_delta_xds() {
             tenant_id: "acme".to_string(),
             idempotency_key: "idem_after_failover".to_string(),
             requested_tier: PriorityTier::Tier0,
-            scheduled_epoch_ms: h.now_ms + 1_000,
+            scheduled_epoch_ms: h.now_ms + 15_000,
             deadline_epoch_ms: None,
             execution_target: mk_target(),
             payload_bytes: vec![],
@@ -789,7 +804,7 @@ async fn uc6_chaos_failover_auto_reroutes_ingress_via_delta_xds() {
     assert_eq!(h.node_b.wheel.staged_count(), 1);
 
     // Hop 3: Node B dispatches with x-shard-fencing-token: 2 & commits ScyllaDB `shard_progress` (τ=2)!
-    let rep = h.node_b.tick_dispatch(h.now_ms + 1_500).await.unwrap();
+    let rep = h.node_b.tick_dispatch(h.now_ms + 15_500).await.unwrap();
     assert_eq!(rep.dispatched_count, 1);
     let _ = h.node_b.dispatcher.flush_watermarks().await.unwrap();
     let prog = h.store.get_shard_progress("acme", shard_on_a).await.unwrap().unwrap();
@@ -1000,7 +1015,7 @@ async fn uc9_recurring_overlap_skip_replace_and_self_healing_reconciliation() {
             RecurringSchedule {
                 schedule_id: "sched_replace".to_string(),
                 tenant_id: "acme".to_string(),
-                schedule_expr: "every:10s".to_string(),
+                schedule_expr: "every:15s".to_string(),
                 priority_tier: PriorityTier::Tier0,
                 execution_target: mk_target(),
                 payload_bytes: vec![],
@@ -1023,9 +1038,9 @@ async fn uc9_recurring_overlap_skip_replace_and_self_healing_reconciliation() {
         .handle_baton(
             RecurringBaton {
                 schedule_id: "sched_replace".to_string(),
-                fired_epoch_ms: h.now_ms + 10_000,
+                fired_epoch_ms: h.now_ms + 15_000,
             },
-            h.now_ms + 10_100,
+            h.now_ms + 15_100,
         )
         .await
         .unwrap();
@@ -1147,8 +1162,8 @@ async fn uc10_wfq_noisy_neighbor_fairness_and_deadline_expiration() {
     assert_eq!(node.wheel.staged_count(), 7); // All 7 deferred tasks safely re-staged in RAM wheel!
 
     let msgs = kafka.messages_for_topic("jobs.dispatch.tier1");
-    let quiet_dispatched = msgs.iter().filter(|m| m.key == "quiet-tenant").count();
-    let noisy_dispatched = msgs.iter().filter(|m| m.key == "noisy-tenant").count();
+    let quiet_dispatched = msgs.iter().filter(|m| m.key.starts_with("quiet-tenant:")).count();
+    let noisy_dispatched = msgs.iter().filter(|m| m.key.starts_with("noisy-tenant:")).count();
     assert_eq!(quiet_dispatched, 2);
     assert_eq!(noisy_dispatched, 3);
 
@@ -1271,4 +1286,164 @@ async fn uc12_deferred_retry_loop_breaker_to_dlq_and_control_plane_replay() {
         h.cp.get_job("job_defer_loop_1").unwrap().current_state,
         JobLifecycleState::Replayed
     );
+}
+
+/// UC13: End-to-End Verification of P0 & P1 Production Wiring:
+/// - P0.1: Fresh Ingress pod reconciles `XdsControlPlane` directly from ScyllaDB `shard_leases`
+/// - P0.2: Fresh SchedulerNode syncs owned shards from ScyllaDB & runs Band 4 Frontier Loader sweep
+/// - P1.1: Restarted RecurringEngine hydrates durable schedules from `scheduler_strong.recurring_job_definitions`
+/// - P1.2: ControlPlane ingests cross-pod `jobs.events.lifecycle` transitions cleanly
+#[tokio::test]
+async fn uc13_p0_p1_xds_sync_band4_sweep_and_recurring_restart_hydration() {
+    let h = boot_full_stack(4).await;
+
+    // 1. P0.1: Brand-new Ingress pod starts with empty xDS and syncs all 4 shard routes from ScyllaDB
+    let fresh_xds = XdsControlPlane::new();
+    let leases = h.store.list_shard_leases(None).await.unwrap();
+    let delta = fresh_xds.reconcile_from_leases(&leases, |owner| format!("{owner}:50051"));
+    assert!(delta.is_some());
+    for shard_id in 0..4u32 {
+        let route = fresh_xds.route_for_shard(shard_id).unwrap();
+        assert_eq!(route.fencing_token, 1);
+        assert!(route.grpc_endpoint.ends_with(":50051"));
+    }
+
+    // 2. P0.2: Submit a Band 4 (> 30m) job (ColdScan only -> 0 in RAM), then boot a fresh SchedulerNode
+    // matching node_a's ID, sync its owned shards from ScyllaDB, and advance time into the 30m frontier!
+    let band4_fire_ms = h.now_ms + 2_400_000; // T + 40m (Band 4 ColdScan)
+    let res = h
+        .cp
+        .submit_jobs(
+            vec![SubmitJobItem {
+                job_id: Some("job_band4_auto_pull".to_string()),
+                tenant_id: "analytics".to_string(),
+                idempotency_key: "idem_b4_auto".to_string(),
+                requested_tier: PriorityTier::Tier1,
+                scheduled_epoch_ms: band4_fire_ms,
+                deadline_epoch_ms: None,
+                execution_target: mk_target(),
+                payload_bytes: vec![],
+                retry_policy: RetryPolicy::default(),
+                is_recurring: false,
+                parent_job_id: None,
+                data_residency: Default::default(),
+            }],
+            h.now_ms,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res[0].band, HorizonBand::Band4FarFuture);
+    let target_shard = res[0].virtual_shard_id;
+    let target_owner = fresh_xds.route_for_shard(target_shard).unwrap().owner_node_id;
+
+    // Seed a watermark entry for ("analytics", target_shard) so `list_tenants_for_shard` discovers it
+    h.store
+        .checkpoint_watermark_lwt(scylla_kit::ShardProgressRecord {
+            tenant_id: "analytics".to_string(),
+            virtual_shard_id: target_shard,
+            last_dispatched_epoch_ms: h.now_ms,
+            last_dispatched_job_id: "init".to_string(),
+            lease_fencing_token: 1,
+            updated_at_ms: h.now_ms,
+        })
+        .await
+        .unwrap();
+
+    let fresh_node = SchedulerNode::new(
+        target_owner,
+        "us-central1-a",
+        h.store.clone(),
+        h.redis.clone(),
+        h.kafka.clone(),
+        Duration::from_millis(1_500),
+        100,
+        100,
+    );
+    // Sync leases from ScyllaDB at T+0 (Band 4 job is still 40m out, outside 30m window -> 0 staged)
+    let synced_shards = fresh_node
+        .sync_owned_shards_from_store(h.now_ms, 1_800_000)
+        .await
+        .unwrap();
+    assert!(synced_shards >= 1);
+    assert_eq!(fresh_node.wheel.staged_count(), 0);
+
+    // Advance wall clock by 15m (job is now 25m out -> inside 30m Band 4 frontier!) and run sweep
+    let staged = fresh_node
+        .run_band4_frontier_sweep(h.now_ms + 900_000, 1_800_000)
+        .await
+        .unwrap();
+    assert_eq!(staged, 1);
+    assert_eq!(fresh_node.wheel.staged_count(), 1);
+
+    // 3. P1.1: Persist a recurring schedule in ScyllaDB, then boot a fresh restarted RecurringEngine
+    // and verify `hydrate_from_store()` restores the schedule with zero data loss!
+    let persistent_recurring = RecurringEngine::new(h.ingress.clone()).with_store(h.store.clone());
+    let _ = persistent_recurring
+        .create_schedule(
+            RecurringSchedule {
+                schedule_id: "sched_survives_restart".to_string(),
+                tenant_id: "billing".to_string(),
+                schedule_expr: "every:15s".to_string(),
+                priority_tier: PriorityTier::Tier1,
+                execution_target: mk_target(),
+                payload_bytes: vec![],
+                retry_policy: RetryPolicy::default(),
+                overlap_policy: OverlapPolicy::Skip,
+                misfire_policy: MisfirePolicy::FireOne,
+                max_runs: Some(10),
+                end_epoch_ms: None,
+                runs_projected: 0,
+                status: ScheduleStatus::Active,
+                last_projected_epoch_ms: None,
+                active_child_job_id: None,
+            },
+            h.now_ms,
+        )
+        .await
+        .unwrap();
+
+    let restarted_recurring = RecurringEngine::new(h.ingress.clone()).with_store(h.store.clone());
+    assert_eq!(restarted_recurring.list_schedules().len(), 0);
+    let hydrated = restarted_recurring.hydrate_from_store().await.unwrap();
+    assert_eq!(hydrated, 1);
+    assert_eq!(restarted_recurring.list_schedules()[0].schedule_id, "sched_survives_restart");
+
+    // 4. P1.2: Verify external cross-pod `LifecycleEvent` ingestion updates ControlPlane state
+    let ext_env = TaskExecutionEnvelope {
+        job_id: "job_cross_pod_ev".to_string(),
+        tenant_id: "acme".to_string(),
+        idempotency_key: "idem_cross_pod".to_string(),
+        priority_tier: PriorityTier::Tier0,
+        scheduled_epoch_ms: h.now_ms,
+        deadline_epoch_ms: None,
+        retry_count: 0,
+        execution_target: mk_target(),
+        payload_descriptor: common_types::PayloadDescriptor::default(),
+        retry_policy: RetryPolicy::default(),
+        traceparent: None,
+        tracestate: None,
+        parent_job_id: None,
+        data_residency: Default::default(),
+    };
+    h.cp.store.ingest_lifecycle_event(LifecycleEvent::new(
+        &ext_env,
+        JobLifecycleState::Submitted,
+        "ingress-pod-az-a",
+        0,
+        "us-central1-a",
+        None,
+        None,
+    ));
+    h.cp.store.ingest_lifecycle_event(LifecycleEvent::new(
+        &ext_env,
+        JobLifecycleState::Completed,
+        "worker-pod-az-b",
+        1,
+        "us-central1-b",
+        None,
+        None,
+    ));
+    let rec = h.cp.get_job("job_cross_pod_ev").unwrap();
+    assert_eq!(rec.current_state, JobLifecycleState::Completed);
+    assert_eq!(rec.events.len(), 2);
 }

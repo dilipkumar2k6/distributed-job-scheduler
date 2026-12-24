@@ -1,3 +1,11 @@
+//! Regional Redis Cluster & Standalone clients for the two scheduler Redis tiers:
+//! - `scheduler-idemp-redis` ([`LeaseStore`]): atomic Lua execution leases, monotonic fencing tokens,
+//!   terminal idempotency keys, and cancellation tombstones.
+//! - `scheduler-edge-redis` ([`EdgeStore`]): ingress deduplication and 10s Read-After-Write (RAW) cache.
+//!
+//! Includes deterministic in-memory implementations ([`InMemoryLeaseStore`], [`InMemoryEdgeStore`])
+//! matching exact Lua CAS and TTL semantics for unit and integration tests.
+
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -39,17 +47,25 @@ else
 end
 "#;
 
+/// Outcome of a worker's pre-flight barrier + atomic lease acquisition in `scheduler-idemp-redis`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreflightOutcome {
+    /// Lease acquired with a strictly monotonic per-job fencing token.
     Acquired { fencing_token: u64 },
+    /// Job has an active cancellation tombstone (`cancelled:{job_id}`); drop without executing.
     SkipCancelled,
+    /// Job already completed under this `job_id` or `idempotency_key`; drop as duplicate.
     SkipDuplicate,
+    /// Another live worker currently holds `lease:{job_id}`; defer rather than double-executing.
     LeaseContention,
 }
 
+/// Outcome of a worker's zombie-safe CAS terminal finalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinalizeOutcome {
+    /// Lease ownership verified, lease released, and terminal idempotency keys persisted.
     Committed,
+    /// Worker lost its lease (expired or superseded by a higher fencing token); abort commit.
     FencingRejected,
 }
 
@@ -69,8 +85,11 @@ pub enum RecoveryPrefilterStatus {
 /// Trait abstracting `scheduler-idemp-redis` so unit tests run identically against InMemoryLeaseStore.
 #[async_trait]
 pub trait LeaseStore: Send + Sync {
+    /// Health-check connectivity to `scheduler-idemp-redis`.
     async fn ping(&self) -> Result<()>;
 
+    /// Runs the 1-RTT pre-flight check (cancelled / duplicate) and, if clear, atomically
+    /// mints a monotonic fencing token and acquires `lease:{job_id}` via [`LUA_ACQUIRE_LEASE`].
     async fn preflight_and_acquire(
         &self,
         job_id: &str,
@@ -80,6 +99,7 @@ pub trait LeaseStore: Send + Sync {
         lease_ttl_ms: u64,
     ) -> Result<PreflightOutcome>;
 
+    /// Compare-and-swap lease TTL renewal; returns `false` if this worker lost ownership (zombie).
     async fn renew_lease_cas(
         &self,
         job_id: &str,
@@ -88,6 +108,7 @@ pub trait LeaseStore: Send + Sync {
         lease_ttl_ms: u64,
     ) -> Result<bool>;
 
+    /// Atomically verifies lease ownership, releases the lease, and writes terminal idempotency keys.
     #[allow(clippy::too_many_arguments)]
     async fn finalize_terminal_cas(
         &self,
@@ -100,6 +121,7 @@ pub trait LeaseStore: Send + Sync {
         retention_ttl_secs: u64,
     ) -> Result<FinalizeOutcome>;
 
+    /// Compare-and-swap lease release used on graceful drain or retryable failure.
     async fn release_lease_cas(
         &self,
         job_id: &str,
@@ -115,24 +137,84 @@ pub trait LeaseStore: Send + Sync {
         tenant_id: &str,
         idempotency_key: &str,
     ) -> Result<RecoveryPrefilterStatus>;
+
+    /// Phase 1 Cancellation Tombstone: writes `cancelled:{job_id}` with TTL (24h default)
+    /// into `scheduler-idemp-redis` so any in-flight or redelivered job is dropped before execution.
+    async fn set_cancelled_tombstone(&self, job_id: &str, ttl_secs: u64) -> Result<()>;
 }
 
+/// Trait abstracting `scheduler-edge-redis` (Edge Idempotency Deduplication + 10s RAW Cache)
+/// shared across all `ingress-service` pods in a region.
+#[async_trait]
+pub trait EdgeStore: Send + Sync {
+    /// Atomically claims `edge:idemp:{tenant_id}:{idempotency_key}` -> `candidate_job_id` with TTL.
+    /// Returns `(job_id, deduplicated)`:
+    /// - `(candidate_job_id, false)` if newly claimed
+    /// - `(existing_job_id, true)` if already submitted within the TTL window
+    async fn claim_or_get_idempotency(
+        &self,
+        tenant_id: &str,
+        idempotency_key: &str,
+        candidate_job_id: &str,
+        ttl_secs: u64,
+    ) -> Result<(String, bool)>;
+
+    /// Writes the 10s Edge Read-After-Write (RAW) status barrier `job:raw:{tenant_id}:{job_id}`.
+    async fn put_raw_status(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+        status_json: &str,
+        ttl_secs: u64,
+    ) -> Result<()>;
+
+    /// Reads the 10s Edge Read-After-Write (RAW) status barrier.
+    async fn get_raw_status(&self, tenant_id: &str, job_id: &str) -> Result<Option<String>>;
+}
+
+/// Builds the edge idempotency key; `{tenant_id}` hash tag co-locates tenant keys on one cluster slot.
+pub fn edge_idemp_key(tenant_id: &str, idempotency_key: &str) -> String {
+    format!("edge:idemp:{{{tenant_id}}}:{idempotency_key}")
+}
+
+/// Builds the 10s edge Read-After-Write status key, co-located per `{tenant_id}`.
+pub fn edge_raw_key(tenant_id: &str, job_id: &str) -> String {
+    format!("job:raw:{{{tenant_id}}}:{job_id}")
+}
+
+// Atomic check-and-set Lua script: prevents TOCTOU race where two concurrent ingress
+// retries both observe a cache miss and mint two distinct job_ids for one idempotency_key.
+const LUA_EDGE_CLAIM_IDEMP: &str = r#"
+local existing = redis.call("GET", KEYS[1])
+if existing then
+  return {1, existing}
+end
+redis.call("SET", KEYS[1], ARGV[1], "EX", tonumber(ARGV[2]))
+return {0, ARGV[1]}
+"#;
+
+/// Builds the active execution lease key; `{job_id}` hash tag guarantees co-location with [`fence_key`]
+/// on the same Redis Cluster slot so [`LUA_ACQUIRE_LEASE`] never fails with `CROSSSLOT`.
 pub fn lease_key(job_id: &str) -> String {
     format!("lease:{{{job_id}}}")
 }
 
+/// Builds the monotonic fencing counter key, hash-tag co-located with [`lease_key`].
 pub fn fence_key(job_id: &str) -> String {
     format!("fence:{{{job_id}}}")
 }
 
+/// Builds the Phase-1 cancellation tombstone key checked during worker pre-flight and recovery.
 pub fn cancelled_key(job_id: &str) -> String {
     format!("cancelled:{job_id}")
 }
 
+/// Builds the terminal idempotency deduplication key (`idemp:<tenant>:<key>`).
 pub fn idemp_key(tenant_id: &str, idempotency_key: &str) -> String {
     format!("idemp:{tenant_id}:{idempotency_key}")
 }
 
+/// Builds the per-job terminal state barrier key (`job:term:<tenant>:<job_id>`).
 pub fn job_term_key(tenant_id: &str, job_id: &str) -> String {
     format!("job:term:{tenant_id}:{job_id}")
 }
@@ -176,12 +258,16 @@ pub struct RedisLeaseStore {
 }
 
 impl RedisLeaseStore {
+    /// Connects to either a multi-AZ Redis Cluster (when given multiple seed URLs or
+    /// `redis-cluster://`) or a single-node Standalone Redis instance.
     pub async fn connect(redis_urls: &str) -> Result<Self> {
         let raw_nodes = parse_redis_nodes(redis_urls);
         if raw_nodes.is_empty() {
             return Err(anyhow!("REDIS_URL must contain at least one Redis node URL"));
         }
 
+        // Normalize custom `redis-cluster://` scheme back to `redis://` for `redis-rs`
+        // while remembering that Cluster mode was explicitly requested.
         let explicit_cluster = raw_nodes
             .iter()
             .any(|u| u.starts_with("redis-cluster://") || u.starts_with("rediss-cluster://"));
@@ -209,6 +295,7 @@ impl RedisLeaseStore {
         }
     }
 
+    /// Explicitly connects in Redis Cluster mode using the provided seed node URLs.
     pub async fn connect_cluster(nodes: Vec<String>) -> Result<Self> {
         let client = ClusterClient::new(nodes)?;
         let conn = client.get_async_connection().await?;
@@ -491,6 +578,9 @@ impl LeaseStore for RedisLeaseStore {
             }
         };
 
+        // Precedence order: Cancelled > Terminal > ActiveLease > Clear.
+        // A cancelled or already-terminal job is permanently skipped during recovery,
+        // whereas an ActiveLease job is already running on a healthy worker.
         if is_cancelled {
             Ok(RecoveryPrefilterStatus::Cancelled)
         } else if idemp_val.is_some() || term_val.is_some() {
@@ -500,6 +590,207 @@ impl LeaseStore for RedisLeaseStore {
         } else {
             Ok(RecoveryPrefilterStatus::Clear)
         }
+    }
+
+    async fn set_cancelled_tombstone(&self, job_id: &str, ttl_secs: u64) -> Result<()> {
+        let key = cancelled_key(job_id);
+        match &self.backend {
+            RedisBackend::Cluster(c) => {
+                let mut conn = c.clone();
+                let _: String = redis::cmd("SET")
+                    .arg(&key)
+                    .arg("1")
+                    .arg("EX")
+                    .arg(ttl_secs.max(60))
+                    .query_async(&mut conn)
+                    .await?;
+            }
+            RedisBackend::Standalone(c) => {
+                let mut conn = c.clone();
+                let _: String = redis::cmd("SET")
+                    .arg(&key)
+                    .arg("1")
+                    .arg("EX")
+                    .arg(ttl_secs.max(60))
+                    .query_async(&mut conn)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Production `EdgeStore` backed by regional 3-AZ `scheduler-edge-redis` (Cluster or Standalone).
+#[derive(Clone)]
+pub struct RedisEdgeStore {
+    backend: RedisBackend,
+}
+
+impl RedisEdgeStore {
+    /// Connects to `scheduler-edge-redis` (Cluster or Standalone depending on `redis_url`).
+    pub async fn connect(redis_url: &str) -> Result<Self> {
+        let lease_store = RedisLeaseStore::connect(redis_url).await?;
+        Ok(Self {
+            backend: lease_store.backend,
+        })
+    }
+}
+
+#[async_trait]
+impl EdgeStore for RedisEdgeStore {
+    async fn claim_or_get_idempotency(
+        &self,
+        tenant_id: &str,
+        idempotency_key: &str,
+        candidate_job_id: &str,
+        ttl_secs: u64,
+    ) -> Result<(String, bool)> {
+        let key = edge_idemp_key(tenant_id, idempotency_key);
+        let script = Script::new(LUA_EDGE_CLAIM_IDEMP);
+        let (dedup, job_id): (i32, String) = match &self.backend {
+            RedisBackend::Cluster(c) => {
+                let mut conn = c.clone();
+                script
+                    .key(&key)
+                    .arg(candidate_job_id)
+                    .arg(ttl_secs.max(60))
+                    .invoke_async(&mut conn)
+                    .await?
+            }
+            RedisBackend::Standalone(c) => {
+                let mut conn = c.clone();
+                script
+                    .key(&key)
+                    .arg(candidate_job_id)
+                    .arg(ttl_secs.max(60))
+                    .invoke_async(&mut conn)
+                    .await?
+            }
+        };
+        Ok((job_id, dedup == 1))
+    }
+
+    async fn put_raw_status(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+        status_json: &str,
+        ttl_secs: u64,
+    ) -> Result<()> {
+        let key = edge_raw_key(tenant_id, job_id);
+        match &self.backend {
+            RedisBackend::Cluster(c) => {
+                let mut conn = c.clone();
+                let _: String = redis::cmd("SET")
+                    .arg(&key)
+                    .arg(status_json)
+                    .arg("EX")
+                    .arg(ttl_secs.max(1))
+                    .query_async(&mut conn)
+                    .await?;
+            }
+            RedisBackend::Standalone(c) => {
+                let mut conn = c.clone();
+                let _: String = redis::cmd("SET")
+                    .arg(&key)
+                    .arg(status_json)
+                    .arg("EX")
+                    .arg(ttl_secs.max(1))
+                    .query_async(&mut conn)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_raw_status(&self, tenant_id: &str, job_id: &str) -> Result<Option<String>> {
+        let key = edge_raw_key(tenant_id, job_id);
+        let val: Option<String> = match &self.backend {
+            RedisBackend::Cluster(c) => {
+                let mut conn = c.clone();
+                redis::cmd("GET").arg(&key).query_async(&mut conn).await?
+            }
+            RedisBackend::Standalone(c) => {
+                let mut conn = c.clone();
+                redis::cmd("GET").arg(&key).query_async(&mut conn).await?
+            }
+        };
+        Ok(val)
+    }
+}
+
+#[derive(Default)]
+struct InMemoryEdgeState {
+    idemp: HashMap<String, (String, Instant)>,
+    raw: HashMap<String, (String, Instant)>,
+}
+
+/// Deterministic in-memory `EdgeStore` matching exact `scheduler-edge-redis` TTL & atomic claim semantics.
+#[derive(Default, Clone)]
+pub struct InMemoryEdgeStore {
+    state: Arc<Mutex<InMemoryEdgeState>>,
+}
+
+impl InMemoryEdgeStore {
+    /// Creates an empty in-memory edge store for tests.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl EdgeStore for InMemoryEdgeStore {
+    async fn claim_or_get_idempotency(
+        &self,
+        tenant_id: &str,
+        idempotency_key: &str,
+        candidate_job_id: &str,
+        ttl_secs: u64,
+    ) -> Result<(String, bool)> {
+        let key = edge_idemp_key(tenant_id, idempotency_key);
+        let now = Instant::now();
+        let mut guard = self.state.lock();
+        if let Some((existing, exp)) = guard.idemp.get(&key) {
+            if *exp > now {
+                return Ok((existing.clone(), true));
+            }
+        }
+        guard.idemp.insert(
+            key,
+            (
+                candidate_job_id.to_string(),
+                now + Duration::from_secs(ttl_secs.max(1)),
+            ),
+        );
+        Ok((candidate_job_id.to_string(), false))
+    }
+
+    async fn put_raw_status(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+        status_json: &str,
+        ttl_secs: u64,
+    ) -> Result<()> {
+        let key = edge_raw_key(tenant_id, job_id);
+        self.state.lock().raw.insert(
+            key,
+            (
+                status_json.to_string(),
+                Instant::now() + Duration::from_secs(ttl_secs.max(1)),
+            ),
+        );
+        Ok(())
+    }
+
+    async fn get_raw_status(&self, tenant_id: &str, job_id: &str) -> Result<Option<String>> {
+        let key = edge_raw_key(tenant_id, job_id);
+        let now = Instant::now();
+        let guard = self.state.lock();
+        Ok(guard
+            .raw
+            .get(&key)
+            .and_then(|(v, exp)| (*exp > now).then(|| v.clone())))
     }
 }
 
@@ -518,18 +809,22 @@ pub struct InMemoryLeaseStore {
 }
 
 impl InMemoryLeaseStore {
+    /// Creates an empty in-memory lease store for tests.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Inserts a cancellation tombstone directly (test helper).
     pub fn mark_cancelled(&self, job_id: &str) {
         self.state.lock().cancelled.insert(job_id.to_string());
     }
 
+    /// Simulates a lease TTL expiry without waiting for wall-clock time (test helper).
     pub fn expire_lease_for_test(&self, job_id: &str) {
         self.state.lock().leases.remove(job_id);
     }
 
+    /// Reads the stored terminal barrier value for assertions in tests.
     pub fn terminal_value(&self, tenant_id: &str, job_id: &str) -> Option<String> {
         self.state
             .lock()
@@ -668,6 +963,11 @@ impl LeaseStore for InMemoryLeaseStore {
         }
         Ok(RecoveryPrefilterStatus::Clear)
     }
+
+    async fn set_cancelled_tombstone(&self, job_id: &str, _ttl_secs: u64) -> Result<()> {
+        self.state.lock().cancelled.insert(job_id.to_string());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -755,5 +1055,31 @@ mod tests {
         assert_eq!(nodes.len(), 3);
         assert_eq!(nodes[0], "redis://redis-0.redis-headless.scheduler.svc:6379");
         assert_eq!(nodes[2], "redis://redis-2.redis-headless.scheduler.svc:6379");
+    }
+
+    #[tokio::test]
+    async fn edge_store_atomic_idempotency_and_raw_barrier() {
+        let edge = InMemoryEdgeStore::new();
+        let (id1, dedup1) = edge
+            .claim_or_get_idempotency("acme", "order-42", "job-100", 86_400)
+            .await
+            .unwrap();
+        assert_eq!(id1, "job-100");
+        assert!(!dedup1);
+
+        let (id2, dedup2) = edge
+            .claim_or_get_idempotency("acme", "order-42", "job-999", 86_400)
+            .await
+            .unwrap();
+        assert_eq!(id2, "job-100");
+        assert!(dedup2);
+
+        edge.put_raw_status("acme", "job-100", r#"{"status":"SUBMITTED"}"#, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            edge.get_raw_status("acme", "job-100").await.unwrap().as_deref(),
+            Some(r#"{"status":"SUBMITTED"}"#)
+        );
     }
 }

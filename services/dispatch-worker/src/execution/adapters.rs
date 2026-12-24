@@ -1,3 +1,9 @@
+//! Pluggable downstream execution adapters and protocol status classifiers.
+//!
+//! Translates heterogeneous target protocols (HTTP/2 webhooks, gRPC, tenant Kafka queues,
+//! ephemeral sandboxes, and CloudEvent topics) into a unified [`ExecutionOutcome`] so the
+//! worker pool can apply consistent retry, circuit-breaker, and DLQ policies.
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use common_types::{InvocationType, TaskExecutionEnvelope};
@@ -24,8 +30,10 @@ pub enum ExecutionOutcome {
     },
 }
 
+/// Uniform async interface implemented by downstream task invocation backends.
 #[async_trait]
 pub trait ExecutionAdapter: Send + Sync {
+    /// Invokes the target described in `env` with `payload`, aborting promptly if `cancel` fires.
     async fn execute(
         &self,
         env: &TaskExecutionEnvelope,
@@ -47,6 +55,7 @@ pub struct AdapterRegistry {
 }
 
 impl AdapterRegistry {
+    /// Builds an adapter registry with a pooled keep-alive HTTP client for low-latency webhooks/gRPC.
     pub fn new(producer: Arc<dyn DispatchProducer>, sandbox_gateway_url: Option<String>) -> Self {
         let http_client = reqwest::Client::builder()
             .pool_max_idle_per_host(128)
@@ -87,6 +96,8 @@ impl AdapterRegistry {
             req = req.header("tracestate", ts);
         }
 
+        // Race the outbound HTTP request against lease-loss/shutdown cancellation so a
+        // zombie worker aborts promptly instead of completing after losing its Redis fence.
         let resp = tokio::select! {
             _ = cancel.cancelled() => {
                 return ExecutionOutcome::TransientError {
@@ -145,6 +156,8 @@ impl AdapterRegistry {
             .header("x-idempotency-key", &env.idempotency_key)
             .body(payload);
 
+        // Race the outbound HTTP request against lease-loss/shutdown cancellation so a
+        // zombie worker aborts promptly instead of completing after losing its Redis fence.
         let resp = tokio::select! {
             _ = cancel.cancelled() => {
                 return ExecutionOutcome::TransientError {
@@ -157,6 +170,8 @@ impl AdapterRegistry {
 
         match resp {
             Ok(r) => {
+                // Prefer the explicit `grpc-status` trailer/header when present; fall back to
+                // HTTP status mapping when a proxy/load-balancer rejected the request upstream.
                 if let Some(grpc_status) = r
                     .headers()
                     .get("grpc-status")
@@ -232,6 +247,8 @@ impl AdapterRegistry {
             .header("x-tenant-id", &env.tenant_id)
             .body(payload);
 
+        // Race the outbound HTTP request against lease-loss/shutdown cancellation so a
+        // zombie worker aborts promptly instead of completing after losing its Redis fence.
         let resp = tokio::select! {
             _ = cancel.cancelled() => {
                 return ExecutionOutcome::TransientError {
@@ -271,6 +288,10 @@ impl ExecutionAdapter for AdapterRegistry {
     }
 }
 
+/// Maps an HTTP response status code (and optional `Retry-After` hint) into an [`ExecutionOutcome`].
+///
+/// 2xx succeeds; 429 and 5xx are transient (retryable); other 4xx are treated as permanent
+/// client/payload errors and routed straight to the DLQ.
 pub fn map_http_status(code: u16, retry_after_ms: Option<u64>) -> ExecutionOutcome {
     match code {
         200..=299 => ExecutionOutcome::Success,
@@ -289,6 +310,10 @@ pub fn map_http_status(code: u16, retry_after_ms: Option<u64>) -> ExecutionOutco
     }
 }
 
+/// Maps a numeric gRPC status code into an [`ExecutionOutcome`].
+///
+/// `OK` (0) succeeds; transient transport/load codes (`DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`,
+/// `ABORTED`, `INTERNAL`, `UNAVAILABLE`) retry; all other codes route straight to the DLQ.
 pub fn map_grpc_status(code: u16) -> ExecutionOutcome {
     match code {
         0 => ExecutionOutcome::Success,                                        // OK
@@ -303,6 +328,7 @@ pub fn map_grpc_status(code: u16) -> ExecutionOutcome {
     }
 }
 
+/// Parses an integer `Retry-After` header (in seconds) into milliseconds for backoff scheduling.
 fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers
         .get("retry-after")

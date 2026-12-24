@@ -1,3 +1,9 @@
+//! 3-AZ Raft leader election abstractions for Coordinator groups.
+//!
+//! Provides a production `etcd` v3 HTTP-gateway implementation (LeaseGrant / KeepAlive /
+//! Revoke) and a deterministic in-memory elector with instant broadcast push watches
+//! for unit and end-to-end failover testing.
+
 use anyhow::Result;
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -41,6 +47,7 @@ pub struct EtcdLeaderElector {
 }
 
 impl EtcdLeaderElector {
+    /// Creates an `etcd` v3 HTTP-gateway elector targeting `endpoint`.
     pub fn new(endpoint: impl Into<String>) -> Self {
         let (watch_tx, _) = broadcast::channel(64);
         Self {
@@ -60,6 +67,8 @@ impl LeaderElector for EtcdLeaderElector {
         candidate_id: &str,
         ttl_ms: u64,
     ) -> Result<bool> {
+        // Clamp TTL to >= 2s because etcd v3 rejects sub-second lease grants and
+        // 2s aligns with the Coordinator's 3-AZ Raft leader failover budget.
         let ttl_secs = (ttl_ms / 1000).max(2);
         let grant_url = format!("{}/v3/lease/grant", self.endpoint);
         let resp = self
@@ -92,6 +101,7 @@ impl LeaderElector for EtcdLeaderElector {
         _candidate_id: &str,
         _ttl_ms: u64,
     ) -> Result<bool> {
+        // Clone the lease ID and drop the mutex before issuing the async HTTP KeepAlive.
         let lease_id = self.leases.lock().get(group_id).cloned();
         let Some(id) = lease_id else {
             return Ok(false);
@@ -146,6 +156,7 @@ impl Default for InMemoryLeaderElector {
 }
 
 impl InMemoryLeaderElector {
+    /// Creates an empty in-memory elector with a broadcast watch channel.
     pub fn new() -> Self {
         let (watch_tx, _) = broadcast::channel(128);
         Self {
@@ -171,6 +182,8 @@ impl LeaderElector for InMemoryLeaderElector {
         candidate_id: &str,
         _ttl_ms: u64,
     ) -> Result<bool> {
+        // Idempotent if `candidate_id` already holds the lock; otherwise strictly
+        // single-leader per `group_id` to mirror etcd Compare-And-Swap semantics.
         let mut map = self.leaders.lock();
         match map.get(group_id) {
             Some(existing) if existing == candidate_id => Ok(true),
@@ -199,6 +212,8 @@ impl LeaderElector for InMemoryLeaderElector {
     }
 
     async fn resign_leadership(&self, group_id: &str, candidate_id: &str) -> Result<()> {
+        // Idempotent if `candidate_id` already holds the lock; otherwise strictly
+        // single-leader per `group_id` to mirror etcd Compare-And-Swap semantics.
         let mut map = self.leaders.lock();
         if map
             .get(group_id)

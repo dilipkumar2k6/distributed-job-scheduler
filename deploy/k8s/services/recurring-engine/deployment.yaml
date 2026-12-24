@@ -39,7 +39,7 @@ spec:
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
-          whenUnsatisfiable: ScheduleAnyway
+          whenUnsatisfiable: DoNotSchedule
           labelSelector:
             matchLabels:
               app: recurring-engine
@@ -47,6 +47,17 @@ spec:
         - name: recurring-engine
           image: recurring-engine:local
           imagePullPolicy: IfNotPresent
+          env:
+            - name: SCYLLA_CONTACT_POINTS
+              value: "scylla-0.scylla-headless:9042"
+            - name: REDIS_URL
+              value: "redis://scheduler-idemp-redis-0.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-1.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-2.scheduler-idemp-redis-headless:6379"
+            - name: EDGE_REDIS_URL
+              value: "redis://scheduler-edge-redis-0.scheduler-edge-redis-headless:6379,redis://scheduler-edge-redis-1.scheduler-edge-redis-headless:6379,redis://scheduler-edge-redis-2.scheduler-edge-redis-headless:6379"
+            - name: KAFKA_BROKERS
+              value: "kafka-bulk-headless:9092"
+            - name: S3_ENDPOINT
+              value: "http://minio:9000"
           ports:
             - containerPort: 8082
               name: http

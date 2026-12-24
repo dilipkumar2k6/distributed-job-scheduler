@@ -1,3 +1,10 @@
+//! Stateless Regional Scheduler Coordinator engine.
+//!
+//! Manages shard ownership lifecycles for a coordinator group: 3-AZ `etcd` Raft
+//! leader election, ScyllaDB Paxos LWT fencing-token transitions (`τ -> τ + 1`),
+//! 1,500ms dead-node failover, graceful node drains, 10s orphan reconciliation,
+//! and `< 50ms` Envoy Delta-xDS route convergence.
+
 use crate::allocator::{find_orphaned_shards, select_target_node, NodeMember};
 use crate::election::LeaderElector;
 use crate::xds_server::{ShardRouteEntry, XdsControlPlane};
@@ -40,6 +47,7 @@ impl Default for CoordinatorConfig {
     }
 }
 
+/// Registration payload sent by a Scheduler Node on startup to join the live fleet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterNodeRequest {
     pub node_id: String,
@@ -48,6 +56,7 @@ pub struct RegisterNodeRequest {
     pub max_shards_capacity: u32,
 }
 
+/// Periodic 500ms liveness and utilization report sent by each Scheduler Node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatRequest {
     pub node_id: String,
@@ -56,6 +65,7 @@ pub struct HeartbeatRequest {
     pub owned_shards: Vec<u32>,
 }
 
+/// Committed shard ownership assignment returned after a ScyllaDB Paxos LWT succeeds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShardAssignment {
     pub virtual_shard_id: u32,
@@ -78,6 +88,7 @@ pub struct SchedulerCoordinator {
 }
 
 impl SchedulerCoordinator {
+    /// Creates a new coordinator replica starting in `STANDBY` mode until elected leader.
     pub fn new(
         config: CoordinatorConfig,
         elector: Arc<dyn LeaderElector>,
@@ -94,6 +105,7 @@ impl SchedulerCoordinator {
         }
     }
 
+    /// Returns `true` if this replica currently holds active leadership for its Raft group.
     pub fn is_leader(&self) -> bool {
         self.is_leader.load(Ordering::Acquire)
     }
@@ -110,8 +122,12 @@ impl SchedulerCoordinator {
             )
             .await?;
 
+        // Store leadership flag with Release semantics before hydrating so concurrent
+        // handlers observe a consistent leader state once hydration completes.
         self.is_leader.store(won, Ordering::Release);
         if won {
+            // Reconstruct xDS routes and load counters from ScyllaDB because coordinators
+            // are stateless and must survive full AZ loss without dropping shard leases.
             self.hydrate_from_scylla().await?;
             info!(
                 coordinator_id = %self.config.coordinator_id,
@@ -123,6 +139,7 @@ impl SchedulerCoordinator {
         Ok(won)
     }
 
+    /// Voluntarily steps down from leadership (e.g., on graceful shutdown) and revokes the etcd lease.
     pub async fn resign_leadership(&self) -> Result<()> {
         self.is_leader.store(false, Ordering::Release);
         self.elector
@@ -194,6 +211,7 @@ impl SchedulerCoordinator {
         exclude_node_id: Option<&str>,
         avoid_az: Option<&str>,
     ) -> Result<ShardAssignment> {
+        // Only the active Raft leader may mutate shard leases to avoid split-brain LWT storms.
         if !self.is_leader() {
             return Err(anyhow!(
                 "coordinator {} is STANDBY; refusing shard mutation",
@@ -201,6 +219,8 @@ impl SchedulerCoordinator {
             ));
         }
 
+        // Strictly monotonic fencing token (τ -> τ + 1) fences any zombie previous owner
+        // at both ScyllaDB Paxos LWT watermark checkpoints and downstream Kafka/Redis checks.
         let existing = self.store.get_shard_lease(virtual_shard_id).await?;
         let next_token = existing.as_ref().map(|l| l.fencing_token + 1).unwrap_or(1);
 
@@ -219,6 +239,8 @@ impl SchedulerCoordinator {
             updated_at_ms: now_ms,
         };
 
+        // Commit ownership atomically via Paxos LWT before updating local counters or xDS;
+        // if another writer raced us with the same or higher token, abort without publishing.
         let applied = self.store.acquire_shard_lease_lwt(lease).await?;
         if !applied {
             return Err(anyhow!(
@@ -272,6 +294,8 @@ impl SchedulerCoordinator {
             return Ok(Vec::new());
         }
 
+        // Remove dead nodes from membership first so subsequent `assign_shard` calls
+        // cannot accidentally select another dead node from the same sweep.
         let dead_set: HashMap<String, String> = dead_nodes.into_iter().collect();
         for dead_id in dead_set.keys() {
             self.nodes.remove(dead_id);
@@ -306,6 +330,8 @@ impl SchedulerCoordinator {
             return Err(anyhow!("coordinator is STANDBY"));
         }
 
+        // Mark draining inside a short write-lock scope before async ScyllaDB calls
+        // so DashMap shard locks are never held across `.await` points.
         let drain_az = {
             let mut n = self
                 .nodes
@@ -362,6 +388,7 @@ impl SchedulerCoordinator {
         Ok(assigned)
     }
 
+    /// Returns the number of currently registered Scheduler Nodes in the membership table.
     pub fn live_node_count(&self) -> usize {
         self.nodes.len()
     }

@@ -1,3 +1,8 @@
+//! Two-tier Claim-Check payload resolver for `dispatch-worker`.
+//!
+//! Keeps Kafka dispatch records small by carrying payloads <= 2KB inline while fetching
+//! larger blobs on demand from a regional S3/MinIO/GCS HTTP gateway with a bounded LRU cache.
+
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use common_types::PayloadDescriptor;
@@ -19,7 +24,9 @@ pub struct PayloadResolver {
 }
 
 impl PayloadResolver {
+    /// Creates a resolver targeting `s3_gateway_base` with an LRU cache capped at `cache_entries` blobs.
     pub fn new(s3_gateway_base: impl Into<String>, cache_entries: usize) -> Self {
+        // Guard against a zero capacity (which `NonZeroUsize::new` would reject).
         let cap = NonZeroUsize::new(cache_entries.max(1)).unwrap();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -32,7 +39,9 @@ impl PayloadResolver {
         }
     }
 
+    /// Resolves task payload bytes via the inline fast path or the cached claim-check store.
     pub async fn resolve(&self, descriptor: &PayloadDescriptor) -> Result<Bytes> {
+        // Tier 1 (fast path): inline payload avoids any object-storage network hop.
         if let Some(ref inline) = descriptor.inline_payload {
             if !inline.is_empty() {
                 return Ok(Bytes::copy_from_slice(inline));
@@ -43,10 +52,12 @@ impl PayloadResolver {
             .as_deref()
             .ok_or_else(|| anyhow!("payload_descriptor missing both inline_payload and claim_check_uri"))?;
 
+        // Tier 2 (cache hit): clone `Bytes` (cheap Arc refcount bump) to avoid redundant S3 GETs on retries.
         if let Some(cached) = self.cache.lock().get(uri).cloned() {
             return Ok(cached);
         }
 
+        // Tier 2 (cache miss): fetch from regional object gateway and populate bounded LRU.
         let fetch_url = self.translate_uri(uri);
         let resp = self.http.get(&fetch_url).send().await?;
         if !resp.status().is_success() {

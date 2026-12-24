@@ -1,9 +1,11 @@
+# Purpose: Regional S3-compatible Claim-Check Object Store (MinIO) for >2KB job payloads.
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: minio
   namespace: scheduler
 spec:
+  serviceName: minio
   replicas: 1
   selector:
     matchLabels:
@@ -19,12 +21,51 @@ spec:
         topology.kubernetes.io/region: "__REGION__"
       containers:
         - name: minio
-          image: minio/minio:latest
-          args: ["server", "/data"]
+          image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+          args: ["server", "/data", "--console-address", ":9001"]
           env:
             - name: MINIO_ROOT_USER
-              value: "scheduler"
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: root-user
             - name: MINIO_ROOT_PASSWORD
-              value: "scheduler123"
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: root-password
           ports:
-            - containerPort: 9000
+            - name: s3
+              containerPort: 9000
+            - name: console
+              containerPort: 9001
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          readinessProbe:
+            httpGet:
+              path: /minio/health/ready
+              port: 9000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /minio/health/live
+              port: 9000
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          volumeMounts:
+            - name: minio-data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: minio-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 100Gi

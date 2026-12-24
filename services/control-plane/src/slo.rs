@@ -1,13 +1,23 @@
+//! Multi-window Google SRE error-budget burn-rate evaluator for operational SLO alerting.
+//!
+//! Converts observed failure ratios into normalized burn-rate multiples so on-call alerts page
+//! only on rapid error-budget exhaustion (`>= 14.4x`) while slower regressions (`>= 6.0x`) open tickets.
+
 use serde::{Deserialize, Serialize};
 
+/// Severity classification produced by multi-window SLO error-budget burn-rate evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AlertSeverity {
+    /// Error budget consumption is within normal bounds (`burn_rate < 6.0x`).
     Healthy,
+    /// Elevated error rate (`6.0x <= burn_rate < 14.4x`); consumes 5% of monthly budget in 6 hours.
     WarningSlowBurn,
+    /// Severe error spike (`burn_rate >= 14.4x`); consumes 2% of monthly budget in 1 hour.
     CriticalFastBurn,
 }
 
+/// Snapshot of a single SLO evaluation including observed error rate, burn multiple, and runbook link.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SloEvaluation {
     pub slo_name: String,
@@ -29,12 +39,16 @@ pub fn evaluate_slo_burn_rate(
     failed_events: u64,
     runbook_id: &str,
 ) -> SloEvaluation {
+    // Clamp error budget floor to 1e-9 to avoid division-by-zero if target_availability is 1.0.
     let error_budget = (1.0 - target_availability).max(1e-9);
+    // Treat zero traffic as 0% error rate so idle clusters do not produce false-positive alerts.
     let observed_error_rate = if total_events == 0 {
         0.0
     } else {
         (failed_events as f64) / (total_events as f64)
     };
+    // Burn rate = how many times faster than steady-state (1.0x = exhausts 100% of 30d budget in 30d)
+    // the error budget is currently being consumed.
     let burn_rate = observed_error_rate / error_budget;
     let severity = if burn_rate >= 14.4 {
         AlertSeverity::CriticalFastBurn

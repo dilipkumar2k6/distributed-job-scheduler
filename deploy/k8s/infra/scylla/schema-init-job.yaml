@@ -1,4 +1,6 @@
-# Purpose: Idempotent CQL schema initializer creating scheduled_jobs, job_lookup, shard_leases, and shard_progress tables (RF=3 across 3 AZs).
+# Purpose: Idempotent CQL schema initializer for ScyllaDB 2026.2 Hybrid 3-Plane Architecture:
+#   1. `scheduler` keyspace (Leaderless Standard Data Plane, Tablets, RF=3 across 3 AZs, TWCS + CDC-compatible) -> scheduled_jobs, job_lookup
+#   2. `scheduler_strong` keyspace (Per-Tablet Raft Strongly Consistent Tables, consistency='global', RF=3 across 3 AZs) -> shard_leases, shard_progress, recurring_job_definitions
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -14,29 +16,52 @@ spec:
       restartPolicy: OnFailure
       containers:
         - name: cqlsh
-          image: scylladb/scylla:6.1
+          image: scylladb/scylla:2026.2
+          env:
+            - name: LOCAL_REGION
+              value: "__REGION__" # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
           command:
             - /bin/sh
             - -c
             - |
               until cqlsh scylla-0.scylla-headless 9042 -e "DESCRIBE KEYSPACES"; do sleep 3; done
               cqlsh scylla-0.scylla-headless 9042 -e "
-                CREATE KEYSPACE IF NOT EXISTS scheduler WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3};
+                CREATE KEYSPACE IF NOT EXISTS scheduler
+                  WITH replication = {'class': 'NetworkTopologyStrategy', '${LOCAL_REGION}': 3}
+                  AND tablets = {'enabled': true}
+                  AND durable_writes = true;
+
+                CREATE KEYSPACE IF NOT EXISTS scheduler_strong
+                  WITH replication = {'class': 'NetworkTopologyStrategy', '${LOCAL_REGION}': 3}
+                  AND tablets = {'enabled': true}
+                  AND consistency = 'global'
+                  AND durable_writes = true;
+
                 CREATE TABLE IF NOT EXISTS scheduler.scheduled_jobs (
                   tenant_id text, time_bucket int, virtual_shard_id int, scheduled_time bigint, job_id text,
                   idempotency_key text, priority_tier text, ingest_mode text, job_status text, is_recurring boolean, payload_json text,
                   PRIMARY KEY ((tenant_id, time_bucket, virtual_shard_id), scheduled_time, job_id)
-                ) WITH CLUSTERING ORDER BY (scheduled_time ASC, job_id ASC);
+                ) WITH CLUSTERING ORDER BY (scheduled_time ASC, job_id ASC)
+                  AND compaction = {'class': 'TimeWindowCompactionStrategy', 'compaction_window_unit': 'HOURS', 'compaction_window_size': '1'};
+
                 CREATE TABLE IF NOT EXISTS scheduler.job_lookup (
                   tenant_id text, job_id text, time_bucket int, virtual_shard_id int, scheduled_time bigint, job_status text,
                   PRIMARY KEY ((tenant_id, job_id))
                 );
-                CREATE TABLE IF NOT EXISTS scheduler.shard_leases (
+
+                CREATE TABLE IF NOT EXISTS scheduler_strong.shard_leases (
                   virtual_shard_id int PRIMARY KEY, coordinator_group text, owner_node_id text, owner_az text,
                   fencing_token bigint, lease_state text, updated_at bigint
                 );
-                CREATE TABLE IF NOT EXISTS scheduler.shard_progress (
+
+                CREATE TABLE IF NOT EXISTS scheduler_strong.shard_progress (
                   tenant_id text, virtual_shard_id int, last_dispatched_epoch_ms bigint, last_dispatched_job_id text,
                   lease_fencing_token bigint, updated_at bigint,
                   PRIMARY KEY ((tenant_id, virtual_shard_id))
+                );
+
+                CREATE TABLE IF NOT EXISTS scheduler_strong.recurring_job_definitions (
+                  tenant_id text, recurring_job_id text, schedule_expr text, overlap_policy text,
+                  status text, next_run_epoch_ms bigint, last_projected_job_id text, updated_at bigint,
+                  PRIMARY KEY ((tenant_id), recurring_job_id)
                 );"

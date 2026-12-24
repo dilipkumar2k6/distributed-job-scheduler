@@ -1,3 +1,9 @@
+//! Binary entrypoint for the stateless `deferred-forwarder` service.
+//!
+//! Consumes a tier's `jobs.dispatch.<tier>.deferred` Kafka topic (using KIP-392 rack-aware
+//! fetching), pauses the local partition in bounded 250ms slices until `deliver_after_ms`
+//! matures, and forwards records back to `jobs.dispatch.<tier>` or to `jobs.dlq.<tier>`.
+
 use anyhow::Result;
 use clap::Parser;
 use common_types::PriorityTier;
@@ -55,6 +61,7 @@ async fn main() -> Result<()> {
 
     let producer: Arc<dyn DispatchProducer> =
         Arc::new(KafkaDispatchProducer::new(&args.kafka_brokers)?);
+    // Pass `availability_zone` as KIP-392 `client.rack` so deferred reads stay local to the AZ.
     let consumer: StreamConsumer = kafka_kit::build_consumer_config(
         args.tier,
         &args.kafka_brokers,
@@ -64,6 +71,7 @@ async fn main() -> Result<()> {
     .create()?;
     consumer.subscribe(&[&deferred_topic])?;
 
+    // Wire Ctrl-C / SIGTERM into a cancellation token for graceful loop exit.
     let shutdown = CancellationToken::new();
     let sig_cancel = shutdown.clone();
     tokio::spawn(async move {
@@ -102,6 +110,7 @@ async fn main() -> Result<()> {
                 }
                 let (deliver_after_ms, defer_count) = parse_defer_headers(&hdr_map);
 
+                // Re-evaluate until the record either matures and is forwarded or hits DLQ/error.
                 loop {
                     match forward_or_dlq(
                         args.tier,
@@ -115,7 +124,8 @@ async fn main() -> Result<()> {
                         &metrics,
                     ).await {
                         Ok(ForwardDecision::WaitMs(wait_ms)) => {
-                            // Local pause (zero spin-loop, keeps heartbeats alive)
+                            // Local pause (zero spin-loop, keeps heartbeats alive): pausing only
+                            // this partition prevents fetching newer records while sleeping <= 250ms.
                             let mut tpl = TopicPartitionList::new();
                             let _ = tpl.add_partition(msg.topic(), msg.partition());
                             let _ = consumer.pause(&tpl);
@@ -123,10 +133,12 @@ async fn main() -> Result<()> {
                             let _ = consumer.resume(&tpl);
                         }
                         Ok(ForwardDecision::ReEnqueueActive) | Ok(ForwardDecision::RouteToDlq) => {
+                            // Commit only after the downstream produce to active dispatch or DLQ succeeds.
                             let _ = consumer.commit_message(&msg, CommitMode::Async);
                             break;
                         }
                         Err(e) => {
+                            // Leave offset uncommitted on produce error so the record is retried.
                             error!(error = %e, "failed to forward deferred record");
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             break;

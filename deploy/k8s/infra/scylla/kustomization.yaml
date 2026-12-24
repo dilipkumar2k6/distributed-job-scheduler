@@ -2,5 +2,9 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - service-headless.yaml
+  - manager-configmap.yaml
   - statefulset.yaml
+  - pdb.yaml
   - schema-init-job.yaml
+  - manager-service.yaml
+  - manager-deployment.yaml

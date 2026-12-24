@@ -1,3 +1,9 @@
+//! End-to-end integration tests for `scheduler-coordinator`.
+//!
+//! Verifies 3-AZ Raft leader failover with ScyllaDB hydration, 1,500ms dead-node
+//! shard failover with monotonic fencing tokens and Delta-xDS ACK/NACK rollback,
+//! and graceful cross-AZ maintenance drains.
+
 use scheduler_coordinator::coordinator::{
     CoordinatorConfig, HeartbeatRequest, RegisterNodeRequest, SchedulerCoordinator,
 };
@@ -6,6 +12,7 @@ use scheduler_coordinator::xds_server::XdsControlPlane;
 use scylla_kit::{InMemoryShardStore, ShardStore};
 use std::sync::Arc;
 
+/// Helper that builds a `SchedulerCoordinator` replica for `group-a` managing shards `0..6`.
 fn make_coord(
     id: &str,
     az: &str,
@@ -29,6 +36,8 @@ fn make_coord(
     )
 }
 
+/// Verifies that when the active AZ-a leader's etcd lease expires, the AZ-b standby
+/// receives the push watch event, wins leadership, and hydrates all shard routes from ScyllaDB.
 #[tokio::test]
 async fn e2e_3az_leader_election_failover_and_scylla_hydration() {
     let elector = Arc::new(InMemoryLeaderElector::new());
@@ -83,6 +92,9 @@ async fn e2e_3az_leader_election_failover_and_scylla_hydration() {
     }
 }
 
+/// Verifies that a node missing >1,500ms of heartbeats triggers cross-AZ shard failover,
+/// bumps the Paxos LWT fencing token (`1 -> 2`), pushes a Delta-xDS update, and preserves
+/// the last-known-good ACKed version if Envoy NACKs a subsequent update.
 #[tokio::test]
 async fn e2e_node_crash_1500ms_failover_bumps_fencing_token_and_pushes_delta_xds() {
     let elector = Arc::new(InMemoryLeaderElector::new());
@@ -153,6 +165,8 @@ async fn e2e_node_crash_1500ms_failover_bumps_fencing_token_and_pushes_delta_xds
     assert_eq!(coord.xds.nack_count(), 1);
 }
 
+/// Verifies that `drain_node` migrates owned shards to a healthy cross-AZ peer
+/// with a strictly incremented fencing token (`1 -> 2`).
 #[tokio::test]
 async fn e2e_graceful_maintenance_drain_migrates_cross_az_with_monotonic_token() {
     let elector = Arc::new(InMemoryLeaderElector::new());

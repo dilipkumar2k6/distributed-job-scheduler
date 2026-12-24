@@ -1,3 +1,8 @@
+//! Thread-safe virtual shard ownership table with a 1,500ms monotonic watchdog.
+//!
+//! Uses `std::time::Instant` (`CLOCK_MONOTONIC_RAW`) rather than wall-clock time so
+//! NTP slews or clock jumps cannot delay self-revocation during a network partition.
+
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use std::time::{Duration, Instant};
@@ -15,6 +20,7 @@ pub enum ShardState {
     Revoked,
 }
 
+/// Snapshot of a locally tracked virtual shard's fencing token and lifecycle state.
 #[derive(Debug, Clone)]
 pub struct OwnedShard {
     pub virtual_shard_id: u32,
@@ -33,6 +39,7 @@ pub struct ShardTable {
 }
 
 impl ShardTable {
+    /// Creates an empty ownership table with a live monotonic watchdog seeded at `Instant::now()`.
     pub fn new(node_id: impl Into<String>, watchdog_timeout: Duration) -> Self {
         Self {
             node_id: node_id.into(),
@@ -42,6 +49,7 @@ impl ShardTable {
         }
     }
 
+    /// Returns the unique identifier of this Scheduler Node.
     pub fn node_id(&self) -> &str {
         &self.node_id
     }
@@ -78,6 +86,7 @@ impl ShardTable {
         revoked
     }
 
+    /// Assigns or updates a virtual shard lease with its committed `fencing_token` and `state`.
     pub fn assign_shard(&self, virtual_shard_id: u32, fencing_token: u64, state: ShardState) {
         self.shards.insert(
             virtual_shard_id,
@@ -89,18 +98,21 @@ impl ShardTable {
         );
     }
 
+    /// Transitions an already-tracked virtual shard to a new lifecycle `ShardState`.
     pub fn set_state(&self, virtual_shard_id: u32, state: ShardState) {
         if let Some(mut s) = self.shards.get_mut(&virtual_shard_id) {
             s.state = state;
         }
     }
 
+    /// Immediately marks `virtual_shard_id` as `Revoked` (e.g., on Paxos LWT rejection or handoff).
     pub fn revoke_shard(&self, virtual_shard_id: u32) {
         if let Some(mut s) = self.shards.get_mut(&virtual_shard_id) {
             s.state = ShardState::Revoked;
         }
     }
 
+    /// Returns a cloned ownership record for `virtual_shard_id`, if present.
     pub fn get(&self, virtual_shard_id: u32) -> Option<OwnedShard> {
         self.shards.get(&virtual_shard_id).map(|s| s.clone())
     }
@@ -108,6 +120,8 @@ impl ShardTable {
     /// Returns `Some(fencing_token)` iff this node actively owns `virtual_shard_id`
     /// AND the monotonic watchdog is alive.
     pub fn active_token(&self, virtual_shard_id: u32) -> Option<u64> {
+        // Fail closed on watchdog expiry even before the 500ms background sweep runs,
+        // guaranteeing zero zombie dispatches after 1,500ms without Coordinator ACKs.
         if !self.is_watchdog_alive() {
             return None;
         }
@@ -120,6 +134,7 @@ impl ShardTable {
         })
     }
 
+    /// Returns all shards currently in `ShardState::Active`, or an empty list if the watchdog expired.
     pub fn active_shards(&self) -> Vec<OwnedShard> {
         if !self.is_watchdog_alive() {
             return Vec::new();

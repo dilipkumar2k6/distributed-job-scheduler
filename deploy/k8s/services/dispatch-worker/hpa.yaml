@@ -1,6 +1,6 @@
 # Purpose: Kubernetes autoscaling/v2 HorizontalPodAutoscalers for Tier 0/1/2 dispatch-worker Deployments.
 # Invariant (KAFKA_DISPATCH_CONSUMER_DESIGN.md Section 2.2): maxReplicas MUST NOT exceed topic partition count P
-# (P=12 in local-kind; increase to match Kafka partition count P) because pods beyond P sit idle in Kafka consumer groups.
+# (P=12 locally; increase to match Kafka partition count P) because pods beyond P sit idle in Kafka consumer groups.
 # Scale-down stabilization (300s) prevents unnecessary Kafka consumer-group rebalance storms.
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler

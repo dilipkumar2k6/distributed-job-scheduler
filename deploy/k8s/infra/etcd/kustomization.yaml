@@ -4,3 +4,4 @@ resources:
   - service-headless.yaml
   - service.yaml
   - statefulset.yaml
+  - pdb.yaml

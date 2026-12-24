@@ -1,3 +1,9 @@
+//! CLI load and fault-scenario generator that publishes synthetic `TaskExecutionEnvelope`
+//! messages directly onto Kafka `jobs.dispatch.<tier>` topics.
+//!
+//! Useful for benchmarking dispatch workers, testing partition classes (`shared` vs. dedicated),
+//! and exercising Claim-Check URI resolution without going through HTTP ingress.
+
 use anyhow::Result;
 use clap::Parser;
 use common_types::{
@@ -42,6 +48,8 @@ async fn main() -> Result<()> {
     let topic = args.tier.dispatch_topic();
 
     for i in 0..args.count {
+        // Honor an explicit `--job-id` only for single-job runs (e.g., targeted idempotency/cancel tests);
+        // multi-job load runs mint unique UUIDv7 IDs per message.
         let job_id = if args.count == 1 {
             args.job_id
                 .clone()
@@ -69,6 +77,7 @@ async fn main() -> Result<()> {
                 event_schema: None,
             },
             payload_descriptor: PayloadDescriptor {
+                // Omit inline bytes when `--claim-check-uri` is supplied to exercise worker S3 hydration.
                 inline_payload: if args.claim_check_uri.is_none() {
                     Some(format!(r#"{{"seq":{i},"tenant":"{}"}}"#, args.tenant).into_bytes())
                 } else {
@@ -85,6 +94,7 @@ async fn main() -> Result<()> {
         };
 
         let bytes = serde_json::to_vec(&env)?;
+        // Attach the partition-class header so workers/brokers can test QoS lane isolation.
         let mut headers = HashMap::new();
         headers.insert(
             HEADER_PARTITION_CLASS.to_string(),

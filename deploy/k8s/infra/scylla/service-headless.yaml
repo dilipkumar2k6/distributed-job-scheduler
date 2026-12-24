@@ -1,4 +1,4 @@
-# Purpose: Regional 3-AZ ScyllaDB cluster headless service for scheduled_jobs, shard_leases, and shard_progress Paxos LWTs.
+# Purpose: Regional 3-AZ ScyllaDB cluster headless service exposing Data Plane (CQL), Control Plane (Raft/Gossip/REST), and Management Plane (Agent/Prometheus) ports.
 apiVersion: v1
 kind: Service
 metadata:
@@ -6,8 +6,21 @@ metadata:
   namespace: scheduler
 spec:
   clusterIP: None
+  publishNotReadyAddresses: true
   selector:
     app: scylla
   ports:
     - name: cql
       port: 9042
+    - name: cql-shard-aware
+      port: 19042
+    - name: intra-node
+      port: 7000
+    - name: tls-intra-node
+      port: 7001
+    - name: rest-api
+      port: 10000
+    - name: agent-https
+      port: 10001
+    - name: prometheus
+      port: 9180

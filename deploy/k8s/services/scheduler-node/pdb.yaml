@@ -1,0 +1,11 @@
+# Purpose: Prevent simultaneous voluntary eviction of >1 Scheduler Node pod so shard handoffs stay graceful.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: scheduler-node-pdb
+  namespace: scheduler
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: scheduler-node

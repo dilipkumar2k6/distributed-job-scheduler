@@ -1,0 +1,11 @@
+# Purpose: Preserve Kafka KRaft quorum & min.insync.replicas=2 during voluntary node drains.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: kafka-bulk-pdb
+  namespace: scheduler
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: kafka-bulk

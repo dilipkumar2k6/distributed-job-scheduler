@@ -1,3 +1,6 @@
+//! Shared domain types, wire contracts, topic/header constants, retry math,
+//! and the Hybrid Logical Clock (HLC) used across all scheduler and worker services.
+
 use chrono::Utc;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -8,11 +11,17 @@ use uuid::Uuid;
 
 /// Canonical Kafka header names used across dispatch-worker & deferred-forwarder.
 pub const HEADER_PARTITION_CLASS: &str = "x-partition-class";
+/// Target epoch timestamp (ms) after which a deferred message may be re-enqueued.
 pub const HEADER_DELIVER_AFTER_MS: &str = "x-deliver-after-ms";
+/// Number of times a message has bounced through `.deferred` (guards against infinite loops).
 pub const HEADER_DEFER_COUNT: &str = "x-defer-count";
+/// Machine-readable reason why a message was deflected to `.deferred`.
 pub const HEADER_DEFER_REASON: &str = "x-defer-reason";
+/// Deterministic SHA-256 error fingerprint for DLQ grouping and alerting.
 pub const HEADER_ERROR_FINGERPRINT: &str = "x-error-fingerprint";
+/// Monotonic shard fencing token stamped by the scheduler node at dispatch time.
 pub const HEADER_SHARD_FENCING_TOKEN: &str = "x-shard-fencing-token";
+/// Kafka topic carrying recurring-job projection events for next-occurrence materialization.
 pub const RECURRING_PROJECT_TOPIC: &str = "jobs.recurring.project";
 
 /// Inline payload threshold (2 KB): payloads larger than this use S3/GCS Claim-Check.
@@ -47,7 +56,9 @@ impl Default for DataResidency {
 }
 
 impl DataResidency {
+    /// Allowed cloud regions for US-sovereign workloads.
     pub const US_REGIONS: &'static [&'static str] = &["us-east1", "us-central1", "us-west1"];
+    /// Allowed cloud regions for EU-sovereign (GDPR) workloads.
     pub const EU_REGIONS: &'static [&'static str] = &["europe-west1", "europe-east1"];
 
     /// Infers the sovereign jurisdiction of a cloud region identifier.
@@ -81,6 +92,7 @@ impl DataResidency {
 }
 
 impl PriorityTier {
+    /// Lowercase canonical slug (`tier0`, `tier1`, `tier2`) used in Kafka topics and metrics.
     pub fn as_slug(self) -> &'static str {
         match self {
             Self::Tier0 => "tier0",
@@ -89,26 +101,32 @@ impl PriorityTier {
         }
     }
 
+    /// Primary active Kafka dispatch topic for this priority tier.
     pub fn dispatch_topic(self) -> String {
         format!("jobs.dispatch.{}", self.as_slug())
     }
 
+    /// Backpressure/retry staging topic polled by the deferred-forwarder.
     pub fn deferred_topic(self) -> String {
         format!("jobs.dispatch.{}.deferred", self.as_slug())
     }
 
+    /// Dead-letter queue topic for poison pills and max-retry-exhausted jobs.
     pub fn dlq_topic(self) -> String {
         format!("jobs.dlq.{}", self.as_slug())
     }
 
+    /// Shared Kafka topic receiving append-only job lifecycle state transitions.
     pub fn lifecycle_topic() -> &'static str {
         "jobs.events.lifecycle"
     }
 
+    /// Kafka consumer group ID for active dispatch workers of this tier.
     pub fn consumer_group(self) -> String {
         format!("worker-dispatch-{}", self.as_slug())
     }
 
+    /// Kafka consumer group ID for deferred-forwarder pods of this tier.
     pub fn deferred_consumer_group(self) -> String {
         format!("worker-dispatch-{}-deferred", self.as_slug())
     }
@@ -184,6 +202,7 @@ impl FromStr for PriorityTier {
     }
 }
 
+/// Per-tier Kafka consumer, concurrency, offset-skew, and graceful-drain tuning parameters.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct TierProfile {
     pub tier: PriorityTier,
@@ -201,6 +220,7 @@ pub struct TierProfile {
     pub max_defer_hops: u32,
 }
 
+/// Partition isolation mode governing how backpressure is applied on tenant saturation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PartitionClass {
@@ -216,16 +236,22 @@ impl Default for PartitionClass {
     }
 }
 
+/// Reason a task was deflected to the `.deferred` topic instead of executing immediately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum DeferReason {
+    /// Tenant hit its per-worker concurrency semaphore cap on a shared partition.
     SemaphoreSaturated,
+    /// Downstream endpoint circuit breaker is currently open.
     CircuitOpen,
+    /// Another worker currently holds the Redis execution lease for this job.
     LeaseContention,
+    /// Execution failed with a retryable error and is waiting for backoff expiry.
     TransientRetry,
 }
 
 impl DeferReason {
+    /// Returns the uppercase wire representation stored in `x-defer-reason`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SemaphoreSaturated => "SEMAPHORE_SATURATED",
@@ -236,6 +262,7 @@ impl DeferReason {
     }
 }
 
+/// Transport/runtime mechanism used by a dispatch worker to invoke a tenant's target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum InvocationType {
@@ -246,6 +273,7 @@ pub enum InvocationType {
     EventTopic,
 }
 
+/// Destination endpoint, protocol, authentication, and timeout configuration for a job.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionTarget {
     pub invocation_type: InvocationType,
@@ -276,6 +304,7 @@ fn default_heartbeat_cadence_ms() -> u64 {
     1_500
 }
 
+/// Dual-mode payload representation: inline bytes for small jobs or Claim-Check URI for large payloads.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PayloadDescriptor {
     /// Present for <= 2KB payloads (92% of jobs — zero extra I/O).
@@ -292,6 +321,7 @@ fn default_content_type() -> String {
     "application/json".to_string()
 }
 
+/// Bounded exponential backoff configuration controlling transient failure retries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetryPolicy {
     #[serde(default = "default_max_attempts")]
@@ -344,11 +374,14 @@ impl RetryPolicy {
         retry_after_ms: Option<u64>,
         jitter_factor: f64,
     ) -> u64 {
+        // Cap exponent at 20 to prevent f64 overflow / infinity on extreme retry counts.
         let exp = self
             .backoff_multiplier
             .powi(retry_count.min(20) as i32);
         let raw = ((self.initial_backoff_ms as f64) * exp).min(self.max_backoff_ms as f64);
+        // Clamp to >= 1ms so callers never schedule a zero-delay hot retry loop.
         let jittered = (raw * jitter_factor).round().max(1.0) as u64;
+        // Respect downstream 429/503 Retry-After hints whenever they exceed our computed backoff.
         match retry_after_ms {
             Some(ra) if ra > jittered => ra,
             _ => jittered,
@@ -356,6 +389,7 @@ impl RetryPolicy {
     }
 }
 
+/// Self-contained dispatch payload serialized onto Kafka and ScyllaDB for a scheduled job.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskExecutionEnvelope {
     pub job_id: String,
@@ -383,15 +417,18 @@ pub struct TaskExecutionEnvelope {
 }
 
 impl TaskExecutionEnvelope {
+    /// Mints a time-ordered UUIDv7 job identifier (`job_<uuidv7>`) for locality in LSM/B-tree indexes.
     pub fn mint_job_id() -> String {
         format!("job_{}", Uuid::now_v7())
     }
 
+    /// Returns `true` if the job carries a hard deadline and `now_ms` has passed it.
     pub fn is_past_deadline(&self, now_ms: i64) -> bool {
         self.deadline_epoch_ms.map(|d| now_ms > d).unwrap_or(false)
     }
 }
 
+/// Canonical state machine values emitted to `jobs.events.lifecycle`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum JobLifecycleState {
@@ -407,6 +444,7 @@ pub enum JobLifecycleState {
     Replayed,
 }
 
+/// Immutable audit event emitted on every job state transition for observability and status queries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LifecycleEvent {
     pub event_id: String,
@@ -427,6 +465,7 @@ pub struct LifecycleEvent {
 }
 
 impl LifecycleEvent {
+    /// Constructs a timestamped lifecycle event with a fresh UUIDv7 `event_id` from an envelope.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         env: &TaskExecutionEnvelope,
@@ -465,6 +504,7 @@ pub fn compute_error_fingerprint(category: &str, detail: &str) -> String {
     format!("{}:{}", category, &digest[..12])
 }
 
+/// Returns current UTC wall-clock time in milliseconds since the Unix epoch.
 pub fn now_epoch_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
@@ -477,6 +517,7 @@ pub struct HlcTimestamp {
     pub logical: u32,
 }
 
+/// Thread-safe Hybrid Logical Clock generator with bounded forward-drift protection.
 #[derive(Debug)]
 pub struct HybridLogicalClock {
     last: parking_lot::Mutex<HlcTimestamp>,
@@ -484,6 +525,7 @@ pub struct HybridLogicalClock {
 }
 
 impl HybridLogicalClock {
+    /// Initializes an HLC anchored at `initial_ms` with a maximum tolerated remote forward skew.
     pub fn new(initial_ms: i64, max_skew_ms: i64) -> Self {
         Self {
             last: parking_lot::Mutex::new(HlcTimestamp {
@@ -498,9 +540,11 @@ impl HybridLogicalClock {
     pub fn tick(&self, wall_ms: i64) -> HlcTimestamp {
         let mut last = self.last.lock();
         if wall_ms > last.physical_ms {
+            // Wall clock advanced: snap physical component forward and reset logical counter.
             last.physical_ms = wall_ms;
             last.logical = 0;
         } else {
+            // Wall clock stalled or jumped backward (NTP step): preserve monotonicity via logical++.
             last.logical += 1;
         }
         *last
@@ -508,6 +552,8 @@ impl HybridLogicalClock {
 
     /// Merges a remote HLC timestamp, rejecting excessive forward clock drift (`> max_skew_ms`).
     pub fn update(&self, wall_ms: i64, remote: HlcTimestamp) -> Result<HlcTimestamp, String> {
+        // Reject messages from peers whose clock is too far in the future so a single
+        // misconfigured host cannot poison the entire cluster's physical_ms forward.
         if remote.physical_ms - wall_ms > self.max_skew_ms {
             return Err(format!(
                 "clock skew exceeded bound: remote={}ms wall={}ms max_skew={}ms",
@@ -516,6 +562,8 @@ impl HybridLogicalClock {
         }
         let mut last = self.last.lock();
         let max_phys = wall_ms.max(last.physical_ms).max(remote.physical_ms);
+        // Advance the logical tie-breaker strictly past whichever timestamp(s) tied at max_phys
+        // so the resulting HLC is strictly greater than both `last` and `remote`.
         let logical = if max_phys == last.physical_ms && max_phys == remote.physical_ms {
             last.logical.max(remote.logical) + 1
         } else if max_phys == last.physical_ms {

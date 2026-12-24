@@ -1,3 +1,8 @@
+//! End-to-end 6-stage integration test exercising the full Coordinator + Scheduler Node
+//! + ScyllaDB + Redis + Kafka lifecycle: election, Band 2/3 push, Band 4 frontier scan,
+//! Wheel 0/1 dispatch, crash failover with Redis pre-filtering & zombie fencing, and
+//! graceful cross-AZ maintenance handoff.
+
 use common_types::{
     ExecutionTarget, InvocationType, PayloadDescriptor, PriorityTier, RetryPolicy,
     TaskExecutionEnvelope, HEADER_SHARD_FENCING_TOKEN, RECURRING_PROJECT_TOPIC,
@@ -16,6 +21,7 @@ use scylla_kit::{InMemoryShardStore, IngestMode, ScheduledJobRow, ShardStore};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Builds a synthetic `TaskExecutionEnvelope` for test staging and dispatch assertions.
 fn mk_envelope(
     job_id: &str,
     tenant_id: &str,
@@ -50,6 +56,7 @@ fn mk_envelope(
     }
 }
 
+/// Builds a ScyllaDB `ScheduledJobRow` aligned to the hourly `time_bucket` of `scheduled_epoch_ms`.
 fn mk_row(
     shard_id: u32,
     job_id: &str,

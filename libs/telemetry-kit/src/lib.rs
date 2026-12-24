@@ -1,3 +1,7 @@
+//! Observability primitives for worker and scheduler pods:
+//! canonical Prometheus metrics, structured JSON `tracing` setup, and the
+//! lightweight Axum HTTP server exposing `/metrics`, `/healthz`, and `/readyz`.
+
 use axum::{routing::get, Router};
 use prometheus::{
     Encoder, GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry,
@@ -23,7 +27,10 @@ pub struct WorkerMetrics {
 }
 
 impl WorkerMetrics {
+    /// Registers all canonical worker-tier Prometheus metrics into a dedicated [`Registry`].
     pub fn new() -> anyhow::Result<Self> {
+        // Use an isolated per-instance Registry rather than the global default registry
+        // so parallel unit tests can construct independent `WorkerMetrics` without collisions.
         let registry = Registry::new();
 
         let dispatch_e2e_latency_ms = HistogramVec::new(
@@ -125,6 +132,7 @@ impl WorkerMetrics {
         })
     }
 
+    /// Encodes all registered metrics into Prometheus text exposition format (`0.0.4`).
     pub fn render_prometheus_text(&self) -> String {
         let metric_families = self.registry.gather();
         let encoder = TextEncoder::new();
@@ -134,9 +142,11 @@ impl WorkerMetrics {
     }
 }
 
+/// Initializes structured JSON logging controlled by `RUST_LOG` (defaulting to `info`).
 pub fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // `try_init()` safely no-ops if a global subscriber was already installed (e.g., in tests).
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .json()

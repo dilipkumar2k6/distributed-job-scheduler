@@ -1,3 +1,9 @@
+//! Binary entrypoint for `dispatch-worker`.
+//!
+//! Bootstraps structured tracing, Prometheus metrics, dynamic etcd policy polling,
+//! Redis lease coordination, Kafka dispatch producer, isolation controls, and the
+//! KIP-392 rack-aware Kafka `StreamConsumer` event loop.
+
 use anyhow::Result;
 use clap::Parser;
 use common_types::PriorityTier;
@@ -58,6 +64,9 @@ struct Args {
 async fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
+    // Prefer the Downward API / init-container zone file over the static env fallback
+    // so KIP-392 `client.rack` always reflects the node's actual cloud availability zone,
+    // keeping Kafka fetches local to the same AZ and avoiding cross-AZ transfer costs.
     let availability_zone = args
         .availability_zone_file
         .as_deref()
@@ -65,6 +74,7 @@ async fn main() -> Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| args.availability_zone.clone());
+    // Load tier-specific defaults (in-flight caps, poll timeouts, drain grace period).
     let profile = args.tier.defaults();
 
     info!(
@@ -76,12 +86,15 @@ async fn main() -> Result<()> {
         "starting dispatch-worker"
     );
 
+    // Expose Prometheus metrics asynchronously so scraping never blocks task dispatch.
     let metrics = Arc::new(WorkerMetrics::new()?);
     let metrics_server = metrics.clone();
     tokio::spawn(async move {
         let _ = serve_metrics(args.metrics_addr, metrics_server).await;
     });
 
+    // Dynamic policy store holds per-tenant concurrency overrides and dedicated-partition
+    // mappings; when an etcd URL is provided, poll every 5s for zero-downtime hot updates.
     let config_store = DynamicConfigStore::new(
         profile.default_max_inflight_per_tenant,
         profile.max_inflight_per_worker,
@@ -92,6 +105,8 @@ async fn main() -> Result<()> {
             .spawn_etcd_poller(url, Duration::from_secs(5));
     }
 
+    // Wire up shared runtime dependencies: Redis lease/fencing store, Kafka producer for
+    // `.deferred`/DLQ/lifecycle topics, bounded LRU claim-check resolver, and adapters.
     let lease_store = Arc::new(RedisLeaseStore::connect(&args.redis_url).await?);
     let producer = Arc::new(KafkaDispatchProducer::new(&args.kafka_brokers)?);
     let payload_resolver = PayloadResolver::new(args.s3_gateway_url, 1_024);
@@ -118,6 +133,8 @@ async fn main() -> Result<()> {
         args.ingress_resubmit_url,
     );
 
+    // Propagate SIGINT/SIGTERM via a shared CancellationToken so the dispatch loop can
+    // pause partitions, drain in-flight tasks, and sync-commit contiguous offsets.
     let shutdown = CancellationToken::new();
     let sig_cancel = shutdown.clone();
     tokio::spawn(async move {

@@ -1,3 +1,7 @@
+//! Operational Control Plane HTTP binary serving the interactive single-page dashboard (`/`)
+//! and `/api/v1/*` management endpoints for job submission, 4-phase cancellation, recurring
+//! schedules, DLQ triage/replay, live xDS cluster topology, and multi-window SLO evaluations.
+
 use anyhow::Result;
 use axum::{
     extract::{Path, State},
@@ -14,18 +18,25 @@ use common_types::{
 };
 use control_plane::service::ControlPlaneService;
 use control_plane::store::{ControlPlaneStore, DlqEntry};
-use ingress_service::claim_check::InMemoryClaimCheckStore;
+use ingress_service::claim_check::{ClaimCheckStore, InMemoryClaimCheckStore, S3ClaimCheckStore};
 use ingress_service::ingress::{IngressService, LocalNodeRouter, SubmitJobItem};
-use kafka_kit::producer::InMemoryProducer;
+use kafka_kit::build_consumer_config;
+use kafka_kit::producer::{DispatchProducer, InMemoryProducer, KafkaDispatchProducer};
+use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
+use rdkafka::Message;
 use recurring_engine::engine::{RecurringEngine, RecurringSchedule};
-use redis_kit::InMemoryLeaseStore;
+use redis_kit::{
+    EdgeStore, InMemoryEdgeStore, InMemoryLeaseStore, LeaseStore, RedisEdgeStore, RedisLeaseStore,
+};
 use scheduler_coordinator::xds_server::XdsControlPlane;
-use scylla_kit::InMemoryShardStore;
+use scylla_kit::{InMemoryShardStore, ScyllaShardStore, ShardStore};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use telemetry_kit::{init_tracing, serve_metrics, WorkerMetrics};
 use tracing::{info, warn};
 
+// Embedded single-page operational dashboard served directly at `/` so the Control Plane
+// binary has zero external frontend build/asset dependencies.
 const DASHBOARD_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
@@ -393,6 +404,20 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
 struct Args {
     #[arg(long, env = "LOCAL_REGION", default_value = "us-central1")]
     local_region: String,
+    #[arg(long, env = "TOTAL_SHARDS", default_value_t = 64)]
+    total_shards: u32,
+    #[arg(long, env = "SCYLLA_CONTACT_POINTS", default_value = "")]
+    scylla_contact_points: String,
+    #[arg(long, env = "REDIS_URL", default_value = "")]
+    redis_url: String,
+    #[arg(long, env = "EDGE_REDIS_URL", default_value = "")]
+    edge_redis_url: String,
+    #[arg(long, env = "KAFKA_BROKERS", default_value = "")]
+    kafka_brokers: String,
+    #[arg(long, env = "S3_ENDPOINT", default_value = "")]
+    s3_endpoint: String,
+    #[arg(long, env = "S3_BUCKET", default_value = "scheduler-claim-check")]
+    s3_bucket: String,
     #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:8090")]
     listen_addr: SocketAddr,
     #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9097")]
@@ -404,21 +429,59 @@ async fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
 
+    // Wire production infrastructure clients when configured; fall back to in-memory stores for local runs.
+    let store: Arc<dyn ShardStore> = if args.scylla_contact_points.trim().is_empty() {
+        Arc::new(InMemoryShardStore::new())
+    } else {
+        let cps: Vec<String> = args
+            .scylla_contact_points
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        Arc::new(ScyllaShardStore::connect(&cps).await?)
+    };
+
+    let redis: Arc<dyn LeaseStore> = if args.redis_url.trim().is_empty() {
+        Arc::new(InMemoryLeaseStore::new())
+    } else {
+        Arc::new(RedisLeaseStore::connect(&args.redis_url).await?)
+    };
+
+    let edge_store: Arc<dyn EdgeStore> = if args.edge_redis_url.trim().is_empty() {
+        Arc::new(InMemoryEdgeStore::new())
+    } else {
+        Arc::new(RedisEdgeStore::connect(&args.edge_redis_url).await?)
+    };
+
+    let producer: Arc<dyn DispatchProducer> = if args.kafka_brokers.trim().is_empty() {
+        Arc::new(InMemoryProducer::new())
+    } else {
+        Arc::new(KafkaDispatchProducer::new(&args.kafka_brokers)?)
+    };
+
+    let claim_check: Arc<dyn ClaimCheckStore> = if args.s3_endpoint.trim().is_empty() {
+        Arc::new(InMemoryClaimCheckStore::new())
+    } else {
+        Arc::new(S3ClaimCheckStore::new(&args.s3_endpoint, &args.s3_bucket)?)
+    };
+
     let xds = XdsControlPlane::new();
-    let producer = Arc::new(InMemoryProducer::new());
     let ingress = Arc::new(
         IngressService::new(
-            64,
-            Arc::new(InMemoryShardStore::new()),
-            Arc::new(InMemoryLeaseStore::new()),
+            args.total_shards,
+            store.clone(),
+            redis,
             producer.clone(),
-            Arc::new(InMemoryClaimCheckStore::new()),
+            claim_check,
             xds.clone(),
             Arc::new(LocalNodeRouter::new()),
         )
-        .with_local_region(args.local_region),
+        .with_edge_store(edge_store)
+        .with_local_region(args.local_region.clone()),
     );
-    let recurring = Arc::new(RecurringEngine::new(ingress.clone()));
+    let recurring = Arc::new(RecurringEngine::new(ingress.clone()).with_store(store));
     let cp = Arc::new(ControlPlaneService::new(
         Arc::new(ControlPlaneStore::new()),
         ingress,
@@ -427,6 +490,45 @@ async fn main() -> Result<()> {
         producer,
     ));
 
+    // Background Kafka consumer ingesting `jobs.events.lifecycle` emitted by all regional pods
+    // so the Control Plane Dashboard reflects live cross-pod job transitions & DLQ events.
+    if !args.kafka_brokers.trim().is_empty() {
+        let brokers = args.kafka_brokers.clone();
+        let rack = args.local_region.clone();
+        let cp_bg = cp.clone();
+        tokio::spawn(async move {
+            let cfg = build_consumer_config(
+                PriorityTier::Tier1,
+                &brokers,
+                "control-plane-lifecycle-group",
+                &rack,
+            );
+            match cfg.create::<StreamConsumer>() {
+                Ok(consumer) => {
+                    if let Err(err) = consumer.subscribe(&[PriorityTier::lifecycle_topic()]) {
+                        warn!(error = %err, "control-plane lifecycle kafka subscribe failed");
+                        return;
+                    }
+                    loop {
+                        match consumer.recv().await {
+                            Ok(msg) => {
+                                if let Some(payload) = msg.payload() {
+                                    if let Ok(ev) = serde_json::from_slice::<LifecycleEvent>(payload) {
+                                        cp_bg.store.ingest_lifecycle_event(ev);
+                                    }
+                                }
+                                let _ = consumer.commit_message(&msg, CommitMode::Async);
+                            }
+                            Err(err) => warn!(error = %err, "control-plane lifecycle recv error"),
+                        }
+                    }
+                }
+                Err(err) => warn!(error = %err, "failed to create control-plane lifecycle consumer"),
+            }
+        });
+    }
+
+    // Expose Prometheus metrics on a dedicated port separate from the dashboard/API listener.
     let metrics = Arc::new(WorkerMetrics::new()?);
     let metrics_addr = args.metrics_addr;
     tokio::spawn(async move {
@@ -445,6 +547,8 @@ async fn main() -> Result<()> {
                     match c.submit_jobs(items, Utc::now().timestamp_millis()).await {
                         Ok(res) => (StatusCode::OK, Json(serde_json::json!({ "results": res }))),
                         Err(e) => {
+                            // Surface Data Sovereignty rejections as HTTP 451 (Unavailable For Legal Reasons)
+                            // to match Ingress Service semantics.
                             let status = if e.to_string().contains("SOVEREIGNTY_VIOLATION") {
                                 StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
                             } else {
@@ -505,6 +609,7 @@ async fn main() -> Result<()> {
                 Json(c.store.list_dlq(None))
             }),
         )
+        // Synthetic DLQ injector for interactive dashboard testing of error-fingerprint triage & replay.
         .route(
             "/api/v1/dlq/simulate",
             post(|State(c): State<Arc<ControlPlaneService>>| async move {

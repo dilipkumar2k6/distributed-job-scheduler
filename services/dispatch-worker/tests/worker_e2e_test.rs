@@ -1,3 +1,9 @@
+//! End-to-end integration tests for [`TaskExecutor`] using in-memory fakes.
+//!
+//! Verifies the full worker execution state machine without external Kafka/Redis containers:
+//! terminal idempotency deduplication, cancellation tombstones, transient retry deflection to
+//! `.deferred`, max-attempt DLQ escalation, and immediate DLQ routing for non-retryable 4xx errors.
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use common_types::{
@@ -17,6 +23,7 @@ use std::sync::Arc;
 use telemetry_kit::WorkerMetrics;
 use tokio_util::sync::CancellationToken;
 
+/// Deterministic mock [`ExecutionAdapter`] that counts invocations and returns a fixed outcome.
 struct ScriptedAdapter {
     outcome: ExecutionOutcome,
     calls: Arc<AtomicUsize>,
@@ -35,6 +42,7 @@ impl ExecutionAdapter for ScriptedAdapter {
     }
 }
 
+/// Constructs a baseline Tier-0 HTTP webhook [`TaskExecutionEnvelope`] for test scenarios.
 fn make_envelope(job_id: &str, tenant: &str, retry_count: u32) -> TaskExecutionEnvelope {
     TaskExecutionEnvelope {
         job_id: job_id.to_string(),
@@ -73,6 +81,7 @@ fn make_envelope(job_id: &str, tenant: &str, retry_count: u32) -> TaskExecutionE
     }
 }
 
+/// Wires a [`TaskExecutor`] with [`InMemoryLeaseStore`], [`InMemoryProducer`], and [`ScriptedAdapter`].
 fn build_executor(
     lease_store: Arc<InMemoryLeaseStore>,
     producer: Arc<InMemoryProducer>,

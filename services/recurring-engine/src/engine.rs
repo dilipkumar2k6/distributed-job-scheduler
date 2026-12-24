@@ -1,11 +1,16 @@
+//! Recurring & Cron Job Lifecycle Engine: baton-driven next-occurrence projection, overlap/misfire
+//! enforcement, Phase 4 series cancellation, and self-healing stalled-schedule reconciliation.
+
 use crate::cron::{deterministic_child_job_id, MisfirePolicy, OverlapPolicy, ScheduleSpec};
 use anyhow::{anyhow, Result};
 use common_types::{ExecutionTarget, PriorityTier, RetryPolicy};
 use dashmap::DashMap;
 use ingress_service::ingress::{IngressService, SubmitJobItem, SubmitJobResult};
+use scylla_kit::{RecurringDefinitionRow, ShardStore};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// Lifecycle state of a recurring schedule series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ScheduleStatus {
@@ -15,6 +20,7 @@ pub enum ScheduleStatus {
     Completed,
 }
 
+/// Persistent definition and runtime projection state for a recurring job series.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecurringSchedule {
     pub schedule_id: String,
@@ -55,14 +61,55 @@ pub struct RecurringBaton {
 pub struct RecurringEngine {
     schedules: DashMap<String, RecurringSchedule>,
     ingress: Arc<IngressService>,
+    /// Optional durable store (`scheduler_strong.recurring_job_definitions`) so schedules survive pod restarts.
+    store: Option<Arc<dyn ShardStore>>,
 }
 
 impl RecurringEngine {
+    /// Creates a new `RecurringEngine` backed by the provided `IngressService` for child projection.
     pub fn new(ingress: Arc<IngressService>) -> Self {
         Self {
             schedules: DashMap::new(),
             ingress,
+            store: None,
         }
+    }
+
+    /// Attaches a durable `ShardStore` (`scheduler_strong.recurring_job_definitions`) for crash-safe persistence.
+    pub fn with_store(mut self, store: Arc<dyn ShardStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Hydrates all recurring schedules from durable ScyllaDB `scheduler_strong.recurring_job_definitions` on boot.
+    pub async fn hydrate_from_store(&self) -> Result<usize> {
+        let Some(store) = &self.store else {
+            return Ok(0);
+        };
+        let rows = store.list_recurring_definitions().await?;
+        let mut loaded = 0usize;
+        for row in rows {
+            if let Ok(sched) = serde_json::from_str::<RecurringSchedule>(&row.payload_json) {
+                self.schedules.insert(sched.schedule_id.clone(), sched);
+                loaded += 1;
+            }
+        }
+        Ok(loaded)
+    }
+
+    async fn persist_schedule(&self, schedule: &RecurringSchedule) -> Result<()> {
+        if let Some(store) = &self.store {
+            let payload_json = serde_json::to_string(schedule)?;
+            store
+                .upsert_recurring_definition(RecurringDefinitionRow {
+                    schedule_id: schedule.schedule_id.clone(),
+                    tenant_id: schedule.tenant_id.clone(),
+                    payload_json,
+                    updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                })
+                .await?;
+        }
+        Ok(())
     }
 
     /// Registers a recurring schedule and immediately projects its first occurrence.
@@ -80,9 +127,11 @@ impl RecurringEngine {
         let results = self.project_target(&mut schedule, vec![first_ts], now_ms).await?;
         self.schedules
             .insert(schedule.schedule_id.clone(), schedule.clone());
+        self.persist_schedule(&schedule).await?;
         Ok((schedule, results))
     }
 
+    /// Pauses an active schedule so subsequent batons project zero new child jobs until resumed.
     pub fn pause_schedule(&self, schedule_id: &str) -> Result<RecurringSchedule> {
         let mut s = self
             .schedules
@@ -92,6 +141,7 @@ impl RecurringEngine {
         Ok(s.clone())
     }
 
+    /// Resumes a previously paused schedule back to `Active`.
     pub fn resume_schedule(&self, schedule_id: &str) -> Result<RecurringSchedule> {
         let mut s = self
             .schedules
@@ -103,6 +153,7 @@ impl RecurringEngine {
         Ok(s.clone())
     }
 
+    /// Marks a schedule `Cancelled` without cancelling any currently active child job.
     pub fn cancel_schedule(&self, schedule_id: &str) -> Result<RecurringSchedule> {
         let mut s = self
             .schedules
@@ -115,6 +166,8 @@ impl RecurringEngine {
     /// Phase 4 Cancellation: marks the recurring series `Cancelled` and cancels its currently
     /// active/staged child job via the 4-Phase Distributed Cancellation Protocol.
     pub async fn cancel_schedule_series(&self, schedule_id: &str) -> Result<RecurringSchedule> {
+        // Release the DashMap shard write guard before awaiting the async ingress cancellation RPC
+        // to avoid holding locks across `.await` points.
         let (tenant_id, active_child, updated) = {
             let mut s = self
                 .schedules
@@ -174,6 +227,7 @@ impl RecurringEngine {
         Ok(recovered)
     }
 
+    /// Returns a snapshot of all registered recurring schedules.
     pub fn list_schedules(&self) -> Vec<RecurringSchedule> {
         self.schedules.iter().map(|e| e.value().clone()).collect()
     }
@@ -195,7 +249,10 @@ impl RecurringEngine {
             return Ok(Vec::new());
         }
 
-        // Section 5.6 Overlap / Concurrency Policy enforcement when a prior child is still active
+        // Section 5.6 Overlap / Concurrency Policy enforcement when a prior child is still active:
+        // - `Skip` drops this tick to avoid overlapping runs.
+        // - `Replace` tears down the prior child via 4-Phase Cancel before scheduling the new tick.
+        // - `Queue` permits concurrent projection without cancelling the prior child.
         if let Some(active_child) = schedule.active_child_job_id.clone() {
             match schedule.overlap_policy {
                 OverlapPolicy::Skip => {
@@ -212,6 +269,7 @@ impl RecurringEngine {
             }
         }
 
+        // Enforce optional `max_runs` cap before projecting further ticks.
         if let Some(max) = schedule.max_runs {
             if schedule.runs_projected >= max {
                 schedule.status = ScheduleStatus::Completed;
@@ -243,6 +301,8 @@ impl RecurringEngine {
         Ok(results)
     }
 
+    // Converts target timestamps into deterministic UUIDv5 child jobs (`rec:<schedule_id>:<ts>`)
+    // and submits them through IngressService so edge idempotency collapses duplicate projections.
     async fn project_target(
         &self,
         schedule: &mut RecurringSchedule,

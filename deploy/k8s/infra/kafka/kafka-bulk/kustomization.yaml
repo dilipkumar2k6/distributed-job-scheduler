@@ -3,4 +3,5 @@ kind: Kustomization
 resources:
   - service-headless.yaml
   - statefulset.yaml
+  - pdb.yaml
   - topic-init-job.yaml

@@ -1,7 +1,8 @@
-CLUSTER_NAME ?= scheduler-3az
-NS ?= scheduler
+CLUSTER_NAME ?= scheduler-sovereign-5region
+SERVICES := dispatch-worker deferred-forwarder scheduler-coordinator scheduler-node ingress-service recurring-engine control-plane
+REGIONS := local-region-us-east local-region-us-central local-region-us-west local-region-eu-west local-region-eu-east
 
-.PHONY: test test-docker build-images k8s-up deploy-workers k8s-down
+.PHONY: test test-docker build-images k8s-up deploy-all k8s-down
 
 ## Fast local Rust workspace tests (requires local cargo)
 test:
@@ -11,28 +12,27 @@ test:
 test-docker:
 	docker build --target test --progress=plain .
 
-## Build slim production images for dispatch-worker & deferred-forwarder
+## Build slim production images for all 7 microservices
 build-images:
-	docker build --target dispatch-worker -t scheduler/dispatch-worker:local .
-	docker build --target deferred-forwarder -t scheduler/deferred-forwarder:local .
+	for svc in $(SERVICES); do \
+		docker build --target "$$svc" -t "$$svc:local" .; \
+	done
 
-## Provision 3-AZ kind cluster + infra (Kafka RF=3, Redis, etcd, MinIO, Prometheus, Mock Target)
+## Provision 5-region, 15-AZ sovereign kind cluster (3 US + 2 EU regions, 3 AZs each)
 k8s-up:
-	kind create cluster --name $(CLUSTER_NAME) --config deploy/k8s/kind-3az.yaml || true
-	kubectl apply -f deploy/k8s/infra/base.yaml
-	kubectl wait --for=condition=ready pod -l app=scheduler-idemp-redis -n $(NS) --timeout=120s
-	kubectl wait --for=condition=complete job/scheduler-idemp-redis-cluster-init -n $(NS) --timeout=120s
-	kubectl wait --for=condition=ready pod -l app=etcd -n $(NS) --timeout=120s
-	kubectl wait --for=condition=ready pod -l app=prometheus -n $(NS) --timeout=120s
-	kubectl wait --for=condition=ready pod -l app=kafka -n $(NS) --timeout=180s
+	kind create cluster --config deploy/k8s/kind-5region-sovereign-cluster.yaml || true
+	kubectl get nodes -L topology.kubernetes.io/jurisdiction,topology.kubernetes.io/region,topology.kubernetes.io/zone
 
-## Load locally built images into kind and deploy Tier 0/1/2 workers + deferred-forwarders
-deploy-workers: build-images
-	kind load docker-image scheduler/dispatch-worker:local --name $(CLUSTER_NAME)
-	kind load docker-image scheduler/deferred-forwarder:local --name $(CLUSTER_NAME)
-	kubectl apply -k deploy/k8s/overlays/local-kind
-	kubectl get pods -n $(NS) -o wide
+## Load all 7 images into kind and deploy all 5 sovereign regions + Envoy Geo-LB
+deploy-all: build-images
+	for svc in $(SERVICES); do \
+		kind load docker-image "$$svc:local" --name $(CLUSTER_NAME); \
+	done
+	for env in $(REGIONS); do \
+		kubectl apply -k "deploy/k8s/environments/$$env"; \
+	done
+	kubectl apply -k deploy/k8s/geo-lb
 
-## Tear down local 3-AZ kind cluster
+## Tear down local 5-region sovereign kind cluster
 k8s-down:
 	kind delete cluster --name $(CLUSTER_NAME)

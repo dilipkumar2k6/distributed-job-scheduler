@@ -1,15 +1,27 @@
+//! Dual-watermark hysteresis flow-control state machine for Kafka consumer partitions.
+//!
+//! Coordinates pod-wide backpressure (concurrency HWM, RSS memory soft cap) with
+//! per-partition guards (dedicated tenant saturation, offset skew) while preventing
+//! rapid pause/resume thrashing on Kafka brokers.
+
 use crate::offset_tracker::TopicPartition;
 use std::collections::{HashMap, HashSet};
 
+/// Independent condition that can hold a Kafka partition in the paused state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PauseReason {
+    /// Pod-wide in-flight task count reached 100% of `max_inflight_worker`.
     GlobalHighWatermark,
+    /// Pod RSS memory ratio reached the 80% cgroup soft cap.
     MemorySoftCap,
+    /// Single-tenant dedicated partition hit its per-tenant concurrency limit.
     DedicatedTenantSaturated,
+    /// Uncommitted offset skew behind a slow head-of-line job exceeded `max_offset_skew`.
     OffsetSkewGuard,
 }
 
 impl PauseReason {
+    /// Returns the Prometheus label value for this pause reason.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::GlobalHighWatermark => "global_hwm",
@@ -20,6 +32,7 @@ impl PauseReason {
     }
 }
 
+/// Minimal diff of Kafka `pause()` and `resume()` operations produced by [`FlowControlController::evaluate`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FlowControlDelta {
     pub to_pause: Vec<TopicPartition>,
@@ -42,7 +55,10 @@ pub struct FlowControlController {
 }
 
 impl FlowControlController {
+    /// Creates a controller with 100%/70% concurrency hysteresis and 80%/65% RSS hysteresis.
     pub fn new(max_inflight_worker: usize) -> Self {
+        // 30% deadband (100% pause -> 70% resume) prevents rapid pause/resume thrashing
+        // when tasks complete one-by-one at the concurrency ceiling.
         let low_watermark_worker = ((max_inflight_worker as f64) * 0.70).floor() as usize;
         Self {
             max_inflight_worker,
@@ -57,6 +73,8 @@ impl FlowControlController {
         }
     }
 
+    /// Synchronizes the controller with the consumer's current partition assignment,
+    /// pruning any revoked partitions so stale pause reasons do not leak across rebalances.
     pub fn set_assigned(&mut self, partitions: impl IntoIterator<Item = TopicPartition>) {
         self.assigned = partitions.into_iter().collect();
         self.active_reasons
@@ -64,6 +82,7 @@ impl FlowControlController {
         self.currently_paused.retain(|tp| self.assigned.contains(tp));
     }
 
+    /// Sets or clears a partition-scoped pause reason (e.g., `DedicatedTenantSaturated` or `OffsetSkewGuard`).
     pub fn set_partition_reason(&mut self, tp: &TopicPartition, reason: PauseReason, active: bool) {
         if !self.assigned.contains(tp) {
             return;
@@ -107,6 +126,8 @@ impl FlowControlController {
                 set.remove(&PauseReason::MemorySoftCap);
             }
 
+            // A partition stays paused until EVERY active reason has cleared, preventing
+            // e.g. an RSS recovery from prematurely resuming a saturated dedicated partition.
             let should_be_paused = !set.is_empty();
             let is_paused = self.currently_paused.contains(tp);
 
@@ -121,6 +142,7 @@ impl FlowControlController {
         delta
     }
 
+    /// Counts how many currently assigned partitions have `reason` active (for Prometheus gauges).
     pub fn paused_count_by_reason(&self, reason: PauseReason) -> usize {
         self.active_reasons
             .values()
@@ -128,6 +150,7 @@ impl FlowControlController {
             .count()
     }
 
+    /// Returns `true` if `tp` is currently paused on the Kafka consumer.
     pub fn is_paused(&self, tp: &TopicPartition) -> bool {
         self.currently_paused.contains(tp)
     }

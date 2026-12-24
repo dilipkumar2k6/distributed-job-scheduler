@@ -1,3 +1,9 @@
+//! Hot-path Kafka task dispatcher, WFQ tenant shaper, and 500ms LWT watermark checkpointer.
+//!
+//! Enforces active shard ownership before every dispatch, attaches `x-shard-fencing-token`
+//! headers for downstream zombie rejection, emits async recurring projection batons, and
+//! checkpoints per-tenant shard progress to ScyllaDB via Paxos LWT (`IF lease_fencing_token <= τ`).
+
 use crate::shard_table::ShardTable;
 use crate::wheel::StagedTask;
 use anyhow::Result;
@@ -35,6 +41,7 @@ pub struct Dispatcher {
 }
 
 impl Dispatcher {
+    /// Creates a dispatcher enforcing `max_per_tenant_per_tick` WFQ shaping (clamped to >= 1).
     pub fn new(
         shard_table: Arc<ShardTable>,
         store: Arc<dyn ShardStore>,
@@ -57,11 +64,15 @@ impl Dispatcher {
         let mut per_tenant_counts: HashMap<String, usize> = HashMap::new();
 
         for task in tasks {
+            // Re-verify live ownership and monotonic watchdog on every task so a shard
+            // revoked mid-batch immediately stops dispatching without emitting zombie traffic.
             let Some(fencing_token) = self.shard_table.active_token(task.virtual_shard_id) else {
                 report.skipped_revoked_count += 1;
                 continue;
             };
 
+            // Per-tenant WFQ shaping: cap dispatches per tenant in a single tick so a
+            // bursty noisy-neighbor cannot starve other tenants sharing the same wheel.
             let count = per_tenant_counts
                 .entry(task.envelope.tenant_id.clone())
                 .or_insert(0);
@@ -82,10 +93,14 @@ impl Dispatcher {
         Ok((report, deferred))
     }
 
+    /// Publishes a single due task to its priority-tier Kafka topic, emits an async
+    /// recurring baton if needed, and advances the in-memory pending watermark.
     pub async fn dispatch_single(&self, task: &StagedTask, fencing_token: u64) -> Result<()> {
         let topic = task.envelope.priority_tier.dispatch_topic();
         let payload = serde_json::to_vec(&task.envelope)?;
         let mut headers = HashMap::new();
+        // Attach the shard's fencing token so downstream Workers/consumers can reject
+        // late or partitioned deliveries from a deposed Scheduler Node.
         headers.insert(
             HEADER_SHARD_FENCING_TOKEN.to_string(),
             fencing_token.to_string(),
@@ -95,8 +110,11 @@ impl Dispatcher {
             task.virtual_shard_id.to_string(),
         );
 
+        // Partition key = `tenant_id:job_id` so whale tenants spread evenly across all P worker pods
+        // instead of bottlenecking on a single partition.
+        let partition_key = format!("{}:{}", task.envelope.tenant_id, task.envelope.job_id);
         self.producer
-            .send(&topic, &task.envelope.tenant_id, &payload, &headers)
+            .send(&topic, &partition_key, &payload, &headers)
             .await?;
 
         // Async recurring baton pass -> jobs.recurring.project (never blocks hot dispatch)
@@ -118,7 +136,9 @@ impl Dispatcher {
                 .await?;
         }
 
-        // Advance in-memory pending watermark for next 500ms Paxos LWT checkpoint
+        // Advance in-memory pending watermark for next 500ms Paxos LWT checkpoint.
+        // Batching checkpoints every 500ms amortizes Paxos LWT cost across thousands of
+        // dispatches while bounding crash-recovery re-scan lag to <= 500ms.
         let mut wms = self.pending_watermarks.lock();
         let key = (task.envelope.tenant_id.clone(), task.virtual_shard_id);
         let should_update = match wms.get(&key) {
@@ -146,6 +166,8 @@ impl Dispatcher {
     /// If any LWT is rejected (meaning a newer owner took over with `τ + 1`), immediately
     /// self-revokes that shard in `ShardTable`!
     pub async fn flush_watermarks(&self) -> Result<(usize, usize)> {
+        // Drain the map under a brief lock so new dispatches can accumulate concurrently
+        // while we issue async ScyllaDB Paxos LWT writes for this checkpoint window.
         let batch: Vec<((String, u32), (i64, String, u64))> = {
             let mut wms = self.pending_watermarks.lock();
             wms.drain().collect()

@@ -151,4 +151,7 @@ Every regional deployment includes **10 HPAs** (plus **1 HPA** on `envoy-geo-lb`
 | [CONTROL_PLANE_DASHBOARD_DESIGN.md](docs/CONTROL_PLANE_DASHBOARD_DESIGN.md) | Decoupled `jobs.events.lifecycle` read path & 7-module operational console |
 | [OBSERVABILITY_SLOS_RUNBOOKS_DESIGN.md](docs/OBSERVABILITY_SLOS_RUNBOOKS_DESIGN.md) | Multi-AZ HA Prometheus, OpenTelemetry, multi-window SRE burn-rate alerts & runbooks |
 | [HPA_AUTOSCALING_GUIDE.md](docs/HPA_AUTOSCALING_GUIDE.md) | Kubernetes `autoscaling/v2` HPA & KEDA lag-based scaling guide |
+| [SCYLLADB_ARCHITECTURE.md](docs/SCYLLADB_ARCHITECTURE.md) | Multi-jurisdiction, 5-region & 3-AZ ScyllaDB `2026.2` 3-plane architecture, read/write paths & AZ failover |
+| [KAFKA_ARCHITECTURE.md](docs/KAFKA_ARCHITECTURE.md) | Multi-jurisdiction, 5-region & 3-AZ Kafka KRaft 3-plane architecture (`kafka-realtime` + `kafka-bulk`), KIP-392 reads & AZ failover |
+| [REDIS_ARCHITECTURE.md](docs/REDIS_ARCHITECTURE.md) | Multi-jurisdiction, 5-region & 3-AZ Redis Cluster 3-plane architecture (3 isolated 6-node clusters), Lua fencing & `< 1s` failover |
 | [KAFKA_PULL_VS_CLOUD_TASKS_PUSH_ARCHITECTURE.md](docs/KAFKA_PULL_VS_CLOUD_TASKS_PUSH_ARCHITECTURE.md) | Architectural & unit-economics comparison: Pull Kafka vs. Push Cloud Tasks |

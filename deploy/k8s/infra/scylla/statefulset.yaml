@@ -1,4 +1,7 @@
-# Purpose: Regional 3-AZ ScyllaDB StatefulSet (3 replicas, 1 per AZ) backing durable job storage and Paxos LWT shard metadata.
+# Purpose: Production Regional 3-AZ Rack-Aware ScyllaDB 2026.2 StatefulSet covering all 3 Planes:
+#   - Data Plane: CQL (:9042) & Shard-Aware CQL (:19042) for Leaderless `scheduler` + Per-Tablet Raft `scheduler_strong`
+#   - Control Plane: Raft Group 0 & Intra-Node (:7000/:7001), Local REST API (:10000), GossipingPropertyFileSnitch
+#   - Management Plane: scylla-manager-agent sidecar (:10001) for automated repairs & sovereign S3/MinIO backups + Prometheus (:9180)
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -7,6 +10,7 @@ metadata:
 spec:
   serviceName: scylla-headless
   replicas: 3
+  podManagementPolicy: OrderedReady
   selector:
     matchLabels:
       app: scylla
@@ -14,7 +18,12 @@ spec:
     metadata:
       labels:
         app: scylla
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9180"
     spec:
+      serviceAccountName: rack-resolver
+      terminationGracePeriodSeconds: 120
       # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
       nodeSelector:
         topology.kubernetes.io/jurisdiction: "__JURISDICTION__"
@@ -22,19 +31,125 @@ spec:
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
-          whenUnsatisfiable: ScheduleAnyway
+          whenUnsatisfiable: DoNotSchedule
           labelSelector:
             matchLabels:
               app: scylla
+      initContainers:
+        - name: resolve-az-rack
+          image: curlimages/curl:8.11.0
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          command:
+            - /bin/sh
+            - -c
+            - |
+              TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+              NODE_JSON=$(curl -sS --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+                -H "Authorization: Bearer ${TOKEN}" \
+                "https://kubernetes.default.svc/api/v1/nodes/${NODE_NAME}")
+              REGION=$(echo "${NODE_JSON}" | sed -n 's/.*"topology.kubernetes.io\/region":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
+              ZONE=$(echo "${NODE_JSON}" | sed -n 's/.*"topology.kubernetes.io\/zone":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
+              printf "dc=%s\nrack=%s\nprefer_local=true\n" "${REGION:-us-central1}" "${ZONE:-us-central1-a}" > /etc/scylla-rackdc/cassandra-rackdc.properties
+          volumeMounts:
+            - name: rackdc-config
+              mountPath: /etc/scylla-rackdc
       containers:
+        # Data Plane + Control Plane (ScyllaDB 2026.2 engine)
         - name: scylla
-          image: scylladb/scylla:6.1
+          image: scylladb/scylla:2026.2
           args:
             - "--seeds=scylla-0.scylla-headless"
-            - "--smp=1"
-            - "--memory=750M"
-            - "--overprovisioned=1"
-            - "--developer-mode=1"
+            - "--endpoint-snitch=GossipingPropertyFileSnitch"
+            - "--experimental-features=strongly-consistent-tables"
+            - "--api-address=127.0.0.1"
+            - "--smp=2"
+            - "--memory=4G"
           ports:
             - containerPort: 9042
               name: cql
+            - containerPort: 19042
+              name: cql-shard-aware
+            - containerPort: 7000
+              name: intra-node
+            - containerPort: 7001
+              name: tls-intra-node
+            - containerPort: 10000
+              name: rest-api
+            - containerPort: 9180
+              name: prometheus
+          resources:
+            requests:
+              cpu: "2"
+              memory: "4Gi"
+            limits:
+              cpu: "2"
+              memory: "5Gi"
+          readinessProbe:
+            tcpSocket:
+              port: 9042
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 9042
+            initialDelaySeconds: 60
+            periodSeconds: 15
+            timeoutSeconds: 5
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "nodetool drain"]
+          volumeMounts:
+            - name: rackdc-config
+              mountPath: /etc/scylla/cassandra-rackdc.properties
+              subPath: cassandra-rackdc.properties
+            - name: scylla-data
+              mountPath: /var/lib/scylla
+        # Management Plane Sidecar (ScyllaDB Manager Agent — repairs, sovereign S3/MinIO backups, health checks)
+        - name: scylla-manager-agent
+          image: scylladb/scylla-manager-agent:3.4
+          args:
+            - "-c"
+            - "/etc/scylla-manager-agent/scylla-manager-agent.yaml"
+          ports:
+            - containerPort: 10001
+              name: agent-https
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          readinessProbe:
+            tcpSocket:
+              port: 10001
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - name: scylla-data
+              mountPath: /var/lib/scylla
+            - name: agent-config
+              mountPath: /etc/scylla-manager-agent
+      volumes:
+        - name: rackdc-config
+          emptyDir: {}
+        - name: agent-config
+          configMap:
+            name: scylla-manager-config
+            items:
+              - key: scylla-manager-agent.yaml
+                path: scylla-manager-agent.yaml
+  volumeClaimTemplates:
+    - metadata:
+        name: scylla-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 100Gi

@@ -1,3 +1,9 @@
+//! Binary entrypoint for `scheduler-node`.
+//!
+//! Boots a data-plane Scheduler Node running the 10ms timing-wheel tick loop,
+//! 500ms monotonic watchdog + ScyllaDB Paxos LWT watermark checkpointing,
+//! HTTP/JSON staging & eviction API (`:50051`), and Prometheus `/metrics` (`:9093`).
+
 use anyhow::Result;
 use axum::{
     extract::{Path, State},
@@ -7,7 +13,9 @@ use axum::{
 };
 use chrono::Utc;
 use clap::Parser;
-use kafka_kit::producer::{DispatchProducer, InMemoryProducer, KafkaDispatchProducer};
+use kafka_kit::producer::{
+    DispatchProducer, DualClusterDispatchProducer, InMemoryProducer, KafkaDispatchProducer,
+};
 use redis_kit::{InMemoryLeaseStore, LeaseStore, RedisLeaseStore};
 use scheduler_node::feeders::{StageError, StageTaskBatchRequest};
 use scheduler_node::node::SchedulerNode;
@@ -18,6 +26,7 @@ use std::time::Duration;
 use telemetry_kit::{init_tracing, serve_metrics, WorkerMetrics};
 use tracing::{info, warn};
 
+/// CLI and environment configuration for a Scheduler Node pod.
 #[derive(Parser, Debug)]
 #[command(name = "scheduler-node")]
 struct Args {
@@ -31,6 +40,8 @@ struct Args {
     redis_url: String,
     #[arg(long, env = "KAFKA_BROKERS", default_value = "")]
     kafka_brokers: String,
+    #[arg(long, env = "KAFKA_REALTIME_BROKERS", default_value = "")]
+    kafka_realtime_brokers: String,
     #[arg(long, env = "STAGE_ADDR", default_value = "0.0.0.0:50051")]
     stage_addr: SocketAddr,
     #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9093")]
@@ -42,6 +53,8 @@ async fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
 
+    // Fall back to in-memory stores/producers when cluster endpoints are unset
+    // so local development and smoke runs work without external dependencies.
     let store: Arc<dyn ShardStore> = if args.scylla_contact_points.trim().is_empty() {
         Arc::new(InMemoryShardStore::new())
     } else {
@@ -61,10 +74,17 @@ async fn main() -> Result<()> {
         Arc::new(RedisLeaseStore::connect(&args.redis_url).await?)
     };
 
-    let producer: Arc<dyn DispatchProducer> = if args.kafka_brokers.trim().is_empty() {
+    let bulk_producer: Arc<dyn DispatchProducer> = if args.kafka_brokers.trim().is_empty() {
         Arc::new(InMemoryProducer::new())
     } else {
         Arc::new(KafkaDispatchProducer::new(&args.kafka_brokers)?)
+    };
+    let producer: Arc<dyn DispatchProducer> = if args.kafka_realtime_brokers.trim().is_empty() {
+        bulk_producer
+    } else {
+        let rt: Arc<dyn DispatchProducer> =
+            Arc::new(KafkaDispatchProducer::new(&args.kafka_realtime_brokers)?);
+        Arc::new(DualClusterDispatchProducer::new(rt, bulk_producer))
     };
 
     let node = Arc::new(SchedulerNode::new(
@@ -78,7 +98,9 @@ async fn main() -> Result<()> {
         1_000,
     ));
 
-    // Background 10ms wheel tick + 500ms watermark checkpoint loop
+    // Background 10ms wheel tick + 500ms watchdog & watermark checkpoint loop.
+    // 10ms ticks service Tier 0 sub-second precision (Wheel 0); every 50th tick (500ms)
+    // enforces the 1.5s monotonic watchdog and flushes Paxos LWT progress watermarks.
     let bg = node.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(10));
@@ -91,9 +113,20 @@ async fn main() -> Result<()> {
                 warn!(error = %err, "wheel tick dispatch error");
             }
             if ticks % 50 == 0 {
+                // Sync authoritative shard leases from ScyllaDB `scheduler_strong.shard_leases`
+                // (refreshes the 1,500ms watchdog and auto-rehydrates newly assigned shards).
+                if let Err(err) = bg.sync_owned_shards_from_store(now, 1_800_000).await {
+                    warn!(error = %err, "shard lease sync error");
+                }
                 let _ = bg.shard_table.enforce_watchdog();
                 if let Err(err) = bg.dispatcher.flush_watermarks().await {
                     warn!(error = %err, "watermark flush error");
+                }
+            }
+            // Every 5s (500 ticks): run Band 4 steady-state Frontier Loader sweep (30m lookahead).
+            if ticks % 500 == 0 {
+                if let Err(err) = bg.run_band4_frontier_sweep(now, 1_800_000).await {
+                    warn!(error = %err, "band 4 frontier sweep error");
                 }
             }
         }
@@ -117,6 +150,8 @@ async fn main() -> Result<()> {
                 |State(n): State<Arc<SchedulerNode>>, Json(req): Json<StageTaskBatchRequest>| async move {
                     match n.stage_task_batch(req, Utc::now().timestamp_millis()).await {
                         Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
+                        // Map stale fencing tokens to 409 CONFLICT so Ingress refreshes its
+                        // xDS route cache, and other ownership/watchdog errors to 503.
                         Err(err @ StageError::StaleFencingToken { .. }) => (
                             StatusCode::CONFLICT,
                             Json(serde_json::json!({ "error": err })),

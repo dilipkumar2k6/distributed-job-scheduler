@@ -8,4 +8,3 @@ resources:
   - scylla
   - minio
   - prometheus
-  - mock-target

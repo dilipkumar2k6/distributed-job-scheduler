@@ -1,3 +1,9 @@
+//! Lease-fenced task execution pipeline for `dispatch-worker`.
+//!
+//! Coordinates atomic Redis Lua pre-flight (cancellation, deduplication, lease + fencing
+//! token acquisition), background CAS lease heartbeat renewal, claim-check payload resolution,
+//! adapter execution, zombie-safe terminal finalization, retry deflection, and DLQ routing.
+
 use crate::execution::adapters::{ExecutionAdapter, ExecutionOutcome};
 use crate::execution::claim_check::PayloadResolver;
 use crate::isolation::circuit_breaker::TenantCircuitBreaker;
@@ -18,9 +24,12 @@ use tracing::{debug, warn};
 
 /// Short retries (<= 10s) route through `.deferred`; longer retries (> 10s) call BatchSubmitJobs.
 const SHORT_RETRY_THRESHOLD_MS: u64 = 10_000;
+/// Lease TTL held in Redis; renewed periodically by the background CAS heartbeat task.
 const LEASE_TTL_MS: u64 = 5_000;
+/// Retention window for terminal idempotency keys (`COMPLETED` / `DEAD_LETTERED`) in Redis.
 const TERMINAL_RETENTION_SECS: u64 = 86_400; // 24h default (configurable up to 7d)
 
+/// Executes admitted tasks end-to-end with Redis fencing, heartbeats, retries, and DLQ routing.
 #[derive(Clone)]
 pub struct TaskExecutor {
     pub worker_id: String,
@@ -37,6 +46,7 @@ pub struct TaskExecutor {
 }
 
 impl TaskExecutor {
+    /// Constructs a new `TaskExecutor` wired to Redis fencing, Kafka producer, resolver, and adapters.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         worker_id: String,
@@ -142,6 +152,8 @@ impl TaskExecutor {
         };
 
         // 2. Spawn 1.5s CAS heartbeat task; if lease is lost (zombie), immediately cancel execution!
+        // Child token propagates both pod-level SIGTERM and per-task lease-loss cancellation
+        // into the running adapter without cancelling sibling tasks.
         let exec_cancel = shutdown_cancel.child_token();
         let hb_cancel = exec_cancel.clone();
         let hb_done = CancellationToken::new();
@@ -150,15 +162,18 @@ impl TaskExecutor {
         let hb_job = env.job_id.clone();
         let hb_worker = self.worker_id.clone();
         let hb_metrics = self.metrics.clone();
+        // Clamp cadence to [200ms, 3000ms] so renewal always fires safely inside `LEASE_TTL_MS` (5s).
         let hb_cadence_ms = env.execution_target.heartbeat_cadence_ms.clamp(200, 3_000);
 
         let hb_handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(hb_cadence_ms));
-            ticker.tick().await; // skip immediate tick
+            ticker.tick().await; // skip immediate tick (lease was just acquired)
             loop {
                 tokio::select! {
                     _ = hb_stop.cancelled() => break,
                     _ = ticker.tick() => {
+                        // Redis Lua CAS verifies `(worker_id, fencing_token)` still own the lease
+                        // before extending TTL; a false result means another worker took over.
                         match hb_store.renew_lease_cas(&hb_job, &hb_worker, fencing_token, LEASE_TTL_MS).await {
                             Ok(true) => {}
                             Ok(false) => {
@@ -168,6 +183,7 @@ impl TaskExecutor {
                                 break;
                             }
                             Err(e) => {
+                                // Keep retrying on transient Redis blips until lease actually expires or CAS fails.
                                 warn!(job_id = %hb_job, error = %e, "heartbeat renewal transient error");
                             }
                         }
@@ -232,12 +248,15 @@ impl TaskExecutor {
                 reason,
                 retry_after_ms,
             } => {
+                // Feed transient failure into the per-tenant sliding-window circuit breaker.
                 self.circuit_breaker.record(&env.tenant_id, false);
 
                 if env.retry_count + 1 >= env.retry_policy.max_attempts {
                     let fp = compute_error_fingerprint("MAX_RETRIES_EXCEEDED", &reason);
                     self.route_to_dlq(&env, fencing_token, &fp, &reason).await;
                 } else {
+                    // Explicitly release the Redis lease (CAS-checked) so the next retry attempt
+                    // can acquire immediately without waiting for `LEASE_TTL_MS` to expire.
                     let _ = self
                         .lease_store
                         .release_lease_cas(&env.job_id, &self.worker_id, fencing_token)
@@ -255,6 +274,8 @@ impl TaskExecutor {
                     )
                     .await;
 
+                    // Short retries stay inside Kafka via `.deferred` for low latency; longer
+                    // backoffs (> 10s) are pushed back to Ingress/ScyllaDB so `.deferred` stays lean.
                     if backoff_ms <= SHORT_RETRY_THRESHOLD_MS || self.ingress_resubmit_url.is_none()
                     {
                         self.deflect_to_deferred(
@@ -280,12 +301,14 @@ impl TaskExecutor {
                 }
             }
             ExecutionOutcome::NonRetryableError { category, reason } => {
+                // Client/payload 4xx errors do not trip the tenant circuit breaker and go straight to DLQ.
                 let fp = compute_error_fingerprint(&category, &reason);
                 self.route_to_dlq(&env, fencing_token, &fp, &reason).await;
             }
         }
     }
 
+    /// Deflects a task to the tier's `.deferred` Kafka topic with maturity timestamp and hop count headers.
     pub async fn deflect_to_deferred(
         &self,
         env: &TaskExecutionEnvelope,
@@ -315,6 +338,8 @@ impl TaskExecutor {
         }
     }
 
+    /// Finalizes the job as `DEAD_LETTERED` in Redis (fenced CAS), publishes to `jobs.dlq.<tier>`,
+    /// and emits a terminal lifecycle event.
     pub async fn route_to_dlq(
         &self,
         env: &TaskExecutionEnvelope,
@@ -357,6 +382,8 @@ impl TaskExecutor {
         .await;
     }
 
+    /// Publishes an asynchronous job state transition event to `jobs.events.lifecycle`
+    /// (decoupling hot-path workers from ScyllaDB writes).
     pub async fn emit_lifecycle(
         &self,
         env: &TaskExecutionEnvelope,

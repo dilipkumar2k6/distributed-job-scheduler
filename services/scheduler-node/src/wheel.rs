@@ -1,3 +1,10 @@
+//! Cache-line-aligned Hierarchical Timing Wheel for sub-second and rolling-horizon scheduling.
+//!
+//! Uses a 2-tier hot dispatch structure — **Wheel 0** (`100 × 10ms` for Tier 0 precision)
+//! and **Wheel 1** (`60 × 1s` for standard dispatch) — fed by **Wheel 2** (`60 × 1m`
+//! rolling 1-hour horizon) via lock-free bucket detach and chunked cascade, with dormant
+//! Wheel 3 (`24 × 1h`) and Wheel 4 (`30 × 1d`) expansion hooks.
+
 use common_types::{PriorityTier, TaskExecutionEnvelope};
 use dashmap::{DashMap, DashSet};
 use parking_lot::Mutex;
@@ -21,6 +28,7 @@ pub struct CompactTaskEntry {
 }
 
 impl CompactTaskEntry {
+    /// Decodes the compact `u8` priority byte back into a typed `PriorityTier`.
     pub fn tier(&self) -> PriorityTier {
         match self.priority_tier {
             0 => PriorityTier::Tier0,
@@ -66,6 +74,7 @@ impl Default for HierarchicalTimingWheel {
 }
 
 impl HierarchicalTimingWheel {
+    /// Allocates all timing wheel buckets and concurrent dedup/payload side tables.
     pub fn new() -> Self {
         Self {
             wheel0_10ms: (0..100).map(|_| Mutex::new(Vec::new())).collect(),
@@ -116,6 +125,8 @@ impl HierarchicalTimingWheel {
             _reserved: [0u8; 26],
         };
 
+        // Insert full payload and reverse index before placing the compact entry into a
+        // wheel bucket so a concurrent tick can never observe a slot with a missing payload.
         self.job_to_slot
             .insert(task.envelope.job_id.clone(), (task.virtual_shard_id, slot));
         self.payloads.insert(slot, task);
@@ -124,8 +135,12 @@ impl HierarchicalTimingWheel {
         true
     }
 
+    /// Routes a compact entry to the finest wheel tier covering `scheduled_epoch_ms - now_ms`.
+    /// Uses `div_euclid`/`rem_euclid` so negative/edge timestamps still map to valid `[0, N)` indices.
     fn place_entry(&self, entry: CompactTaskEntry, now_ms: i64) {
         let delta_ms = entry.scheduled_epoch_ms - now_ms;
+        // Tier 0 tasks due within 1s go to Wheel 0 (10ms buckets, 100 slots = 1s span)
+        // for sub-20ms P99 dispatch accuracy; all other <60s tasks go to Wheel 1 (1s buckets).
         if entry.priority_tier == 0 && delta_ms < 1_000 {
             let idx = (entry.scheduled_epoch_ms.div_euclid(10)).rem_euclid(100) as usize;
             self.wheel0_10ms[idx].lock().push(entry);
@@ -160,11 +175,15 @@ impl HierarchicalTimingWheel {
     /// Lock-free bucket detach + chunked cascade (`chunk_size` = 1,000) from Wheel 2 (1m)
     /// into Wheel 1 (1s) / Wheel 0 (10ms) without holding the Wheel 2 bucket lock during redistribution.
     pub fn cascade_wheel2_bucket(&self, minute_slot: usize, now_ms: i64, chunk_size: usize) -> usize {
+        // Detach the entire minute bucket with O(1) `mem::take` so producers staging new
+        // tasks into Wheel 2 are never blocked while we redistribute entries in chunks.
         let detached: Vec<CompactTaskEntry> = {
             let mut guard = self.wheel2_1m[minute_slot % 60].lock();
             std::mem::take(&mut *guard)
         };
 
+        // Process in bounded chunks and group by destination bucket to minimize lock
+        // acquisitions on Wheel 0 / Wheel 1 during high-volume minute rollovers.
         let mut cascaded = 0usize;
         for chunk in detached.chunks(chunk_size.max(1)) {
             let mut grouped_w1: HashMap<usize, Vec<CompactTaskEntry>> = HashMap::new();
@@ -203,6 +222,8 @@ impl HierarchicalTimingWheel {
             let mut remaining = Vec::new();
             for entry in guard.drain(..) {
                 if entry.scheduled_epoch_ms <= now_ms {
+                    // If `payloads.remove` returns None, the job was already evicted via
+                    // Phase 2 cancellation — silently discard the tombstone entry.
                     if let Some((_, task)) = self.payloads.remove(&entry.payload_slot) {
                         self.job_to_slot.remove(&task.envelope.job_id);
                         if let Some(dedup) = self.dedup_by_shard.get(&task.virtual_shard_id) {
@@ -230,6 +251,8 @@ impl HierarchicalTimingWheel {
             let mut remaining = Vec::new();
             for entry in guard.drain(..) {
                 if entry.scheduled_epoch_ms <= now_ms {
+                    // If `payloads.remove` returns None, the job was already evicted via
+                    // Phase 2 cancellation — silently discard the tombstone entry.
                     if let Some((_, task)) = self.payloads.remove(&entry.payload_slot) {
                         self.job_to_slot.remove(&task.envelope.job_id);
                         if let Some(dedup) = self.dedup_by_shard.get(&task.virtual_shard_id) {
@@ -246,11 +269,13 @@ impl HierarchicalTimingWheel {
         due
     }
 
+    /// Returns the number of live (non-evicted, non-popped) tasks currently staged in the wheel.
     pub fn staged_count(&self) -> usize {
         self.payloads.len()
     }
 }
 
+/// Non-cryptographic 64-bit FNV-1a hash used to pack compact job/tenant fingerprints into 64B entries.
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in bytes {

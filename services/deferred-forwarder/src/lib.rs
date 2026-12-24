@@ -1,3 +1,9 @@
+//! Core library for the stateless `deferred-forwarder` service.
+//!
+//! Evaluates matured records from `jobs.dispatch.<tier>.deferred` and either pauses locally
+//! until maturity (`deliver_after_ms`), re-enqueues to the active `jobs.dispatch.<tier>` topic,
+//! or deterministically breaks infinite retry/deflection cycles by routing to `jobs.dlq.<tier>`.
+
 use anyhow::Result;
 use common_types::{
     compute_error_fingerprint, now_epoch_ms, JobLifecycleState, LifecycleEvent, PriorityTier,
@@ -8,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use telemetry_kit::WorkerMetrics;
 
+/// Routing decision emitted by [`evaluate_deferred_record`] for a deferred Kafka record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardDecision {
     /// Wait `sleep_ms` (capped at 250ms) via local partition pause before forwarding.
@@ -26,14 +33,20 @@ pub fn evaluate_deferred_record(
     max_defer_hops: u32,
     deadline_epoch_ms: Option<i64>,
 ) -> ForwardDecision {
+    // 1. Hop-count loop breaker: prevents saturated tenants or broken endpoints from
+    //    ping-ponging indefinitely between active and `.deferred` topics.
     if defer_count >= max_defer_hops {
         return ForwardDecision::RouteToDlq;
     }
+    // 2. Hard deadline enforcement: expired tasks are dead-lettered immediately instead of
+    //    wasting downstream capacity.
     if let Some(deadline) = deadline_epoch_ms {
         if now_ms > deadline {
             return ForwardDecision::RouteToDlq;
         }
     }
+    // 3. Not yet mature: cap each local pause at 250ms so the Kafka consumer loop stays
+    //    responsive to heartbeats, rebalances, and SIGTERM.
     if now_ms < deliver_after_ms {
         let delta = (deliver_after_ms - now_ms) as u64;
         return ForwardDecision::WaitMs(delta.min(250));
@@ -58,6 +71,7 @@ pub async fn forward_or_dlq(
     let env: TaskExecutionEnvelope = match serde_json::from_slice(raw_payload) {
         Ok(e) => e,
         Err(e) => {
+            // Corrupt deferred record (poison pill) -> isolate straight into DLQ so it cannot block the partition.
             let fp = compute_error_fingerprint("DEFER_PARSE_ERROR", &e.to_string());
             let mut hdrs = HashMap::new();
             hdrs.insert(HEADER_ERROR_FINGERPRINT.to_string(), fp.clone());
@@ -83,6 +97,7 @@ pub async fn forward_or_dlq(
     match decision {
         ForwardDecision::WaitMs(ms) => Ok(ForwardDecision::WaitMs(ms)),
         ForwardDecision::ReEnqueueActive => {
+            // Preserve `x-defer-count` across hops so the loop breaker accurately counts total deflections.
             let mut hdrs = HashMap::new();
             hdrs.insert(HEADER_DEFER_COUNT.to_string(), defer_count.to_string());
             producer
@@ -134,6 +149,7 @@ pub async fn forward_or_dlq(
     }
 }
 
+/// Extracts `(deliver_after_ms, defer_count)` from stringified Kafka headers, defaulting to `0`.
 pub fn parse_defer_headers(headers: &HashMap<String, String>) -> (i64, u32) {
     let deliver_after = headers
         .get(HEADER_DELIVER_AFTER_MS)

@@ -1,3 +1,8 @@
+//! Dynamic runtime policy store backed by regional etcd snapshots.
+//!
+//! Enables live updates to per-tenant concurrency caps and dedicated partition
+//! bindings across worker pods without requiring pod restarts.
+
 use common_types::PartitionClass;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -16,6 +21,7 @@ pub struct DynamicPolicySnapshot {
     pub partition_classes: std::collections::HashMap<i32, PartitionBinding>,
 }
 
+/// Associates a Kafka partition with its isolation class and (if dedicated) its pinned tenant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartitionBinding {
     pub class: PartitionClass,
@@ -33,6 +39,7 @@ pub struct DynamicConfigStore {
 }
 
 impl DynamicConfigStore {
+    /// Creates an empty store with a fallback per-tenant cap and a hard pod-wide ceiling.
     pub fn new(default_tenant_cap: usize, max_worker_cap: usize) -> Self {
         Self {
             default_tenant_cap,
@@ -42,9 +49,12 @@ impl DynamicConfigStore {
         }
     }
 
+    /// Replaces all cached overrides from a freshly fetched etcd policy snapshot.
     pub fn apply_snapshot(&self, snap: DynamicPolicySnapshot) {
         self.tenant_caps.clear();
         for (tenant, cap) in snap.tenant_inflight_overrides {
+            // Clamp every override to `max_worker_cap` so a misconfigured etcd entry
+            // cannot grant a single tenant more permits than the pod can safely execute.
             self.tenant_caps.insert(tenant, cap.min(self.max_worker_cap));
         }
         self.partitions.clear();
@@ -53,11 +63,13 @@ impl DynamicConfigStore {
         }
     }
 
+    /// Inserts or updates a per-tenant concurrency override, clamped to `max_worker_cap`.
     pub fn set_tenant_cap(&self, tenant_id: impl Into<String>, cap: usize) {
         self.tenant_caps
             .insert(tenant_id.into(), cap.min(self.max_worker_cap));
     }
 
+    /// Marks `partition` as dedicated to a single noisy/anchor tenant (eligible for broker pause).
     pub fn set_dedicated_partition(&self, partition: i32, tenant_id: impl Into<String>) {
         self.partitions.insert(
             partition,
@@ -68,6 +80,7 @@ impl DynamicConfigStore {
         );
     }
 
+    /// Returns the effective in-flight concurrency cap for `tenant_id`.
     pub fn tenant_cap(&self, tenant_id: &str) -> usize {
         self.tenant_caps
             .get(tenant_id)
@@ -75,6 +88,8 @@ impl DynamicConfigStore {
             .unwrap_or(self.default_tenant_cap)
     }
 
+    /// Resolves whether `partition` is `Shared` or `Dedicated`.
+    /// Authoritative etcd bindings take precedence over the Kafka message header hint.
     pub fn partition_class(&self, partition: i32, header_hint: Option<&str>) -> PartitionClass {
         if let Some(binding) = self.partitions.get(&partition) {
             return binding.class;
@@ -85,6 +100,7 @@ impl DynamicConfigStore {
         }
     }
 
+    /// Returns the pinned `tenant_id` if `partition` is bound as a dedicated partition.
     pub fn dedicated_tenant_for(&self, partition: i32) -> Option<String> {
         self.partitions
             .get(&partition)
@@ -98,6 +114,7 @@ impl DynamicConfigStore {
         poll_interval: Duration,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
+            // Short 3s HTTP timeout ensures a degraded etcd gateway never stalls the poller loop.
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(3))
                 .build()
@@ -105,6 +122,8 @@ impl DynamicConfigStore {
             let mut ticker = tokio::time::interval(poll_interval);
             loop {
                 ticker.tick().await;
+                // Fail-safe design: any non-200 response or network error retains the last
+                // known-good in-memory policy rather than clearing tenant caps during an outage.
                 match client.get(&endpoint_url).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         match resp.json::<DynamicPolicySnapshot>().await {

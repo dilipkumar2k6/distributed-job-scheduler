@@ -1,3 +1,6 @@
+//! Kafka client configuration builders and worker runtime primitives:
+//! dual-watermark flow control, contiguous offset tracking, and producer abstractions.
+
 pub mod flow_control;
 pub mod offset_tracker;
 pub mod producer;
@@ -16,10 +19,15 @@ pub fn build_consumer_config(
     let mut cfg = ClientConfig::new();
     cfg.set("bootstrap.servers", brokers)
         .set("group.id", group_id)
+        // Enable AZ-local follower fetching to eliminate cross-AZ network egress charges.
         .set("client.rack", client_rack)
+        // Manual commits only: offsets are committed strictly via `PartitionOffsetTracker`
+        // so out-of-order async task completion never silently skips uncommitted messages.
         .set("enable.auto.commit", "false")
         .set("auto.offset.reset", "earliest")
+        // Incremental cooperative rebalancing avoids stop-the-world pauses during pod rollouts.
         .set("partition.assignment.strategy", "cooperative-sticky")
+        // Cap per-fetch payload size to bound worker heap usage under bursty traffic.
         .set("fetch.max.bytes", profile.fetch_max_bytes.to_string())
         .set(
             "max.poll.interval.ms",
@@ -37,8 +45,10 @@ pub fn build_consumer_config(
 pub fn build_producer_config(brokers: &str) -> ClientConfig {
     let mut cfg = ClientConfig::new();
     cfg.set("bootstrap.servers", brokers)
+        // Wait for full ISR durability and enable broker-side sequence deduplication.
         .set("acks", "all")
         .set("enable.idempotence", "true")
+        // LZ4 + 2ms micro-batching improves throughput with negligible tail-latency impact.
         .set("compression.type", "lz4")
         .set("linger.ms", "2")
         .set("message.timeout.ms", "10000");

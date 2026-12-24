@@ -1,0 +1,11 @@
+# Purpose: Preserve 3-AZ Scheduler Coordinator HA during voluntary node drains.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: scheduler-coordinator-pdb
+  namespace: scheduler
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: scheduler-coordinator

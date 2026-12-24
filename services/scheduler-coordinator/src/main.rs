@@ -1,3 +1,9 @@
+//! Binary entrypoint for `scheduler-coordinator`.
+//!
+//! Boots a stateless Coordinator replica participating in a 3-AZ `etcd` Raft group,
+//! exposes the Scheduler Node control API (`:50052`), the Envoy Delta-xDS HTTP/JSON
+//! control plane (`:18000`), and Prometheus `/metrics` (`:9094`).
+
 use anyhow::Result;
 use axum::{
     extract::{Path, State},
@@ -20,6 +26,7 @@ use std::time::Duration;
 use telemetry_kit::{init_tracing, serve_metrics, WorkerMetrics};
 use tracing::{info, warn};
 
+/// CLI and environment configuration for a Zonal Coordinator replica.
 #[derive(Parser, Debug)]
 #[command(name = "scheduler-coordinator")]
 struct Args {
@@ -45,6 +52,7 @@ struct Args {
     metrics_addr: SocketAddr,
 }
 
+/// Request body sent by Envoy proxies to ACK or NACK a pushed Delta-xDS version.
 #[derive(Deserialize)]
 struct XdsAckBody {
     envoy_id: String,
@@ -58,6 +66,8 @@ async fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
 
+    // Fall back to in-memory implementations when external cluster endpoints are omitted
+    // so local dev and integration tests can boot without etcd or ScyllaDB.
     let elector: Arc<dyn LeaderElector> = if args.etcd_endpoint.trim().is_empty() {
         Arc::new(InMemoryLeaderElector::new())
     } else {
@@ -94,9 +104,12 @@ async fn main() -> Result<()> {
         store,
         XdsControlPlane::new(),
     ));
+    // Immediately attempt 3-AZ Raft election; standby replicas remain passive until promoted.
     let _ = coord.try_become_leader().await?;
 
-    // Background 500ms dead-node failover + 10s orphan reconciliation loop
+    // Background 500ms dead-node failover + 10s orphan reconciliation loop.
+    // 500ms cadence matches the node heartbeat interval so >1.5s stalls trigger rapid failover;
+    // every 20th tick (10s) audits the full managed shard range to catch any unassigned shards.
     let bg = coord.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(500));

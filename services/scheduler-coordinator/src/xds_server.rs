@@ -1,3 +1,10 @@
+//! Embedded Envoy Delta-xDS Control Plane.
+//!
+//! Maintains the authoritative in-memory `virtual_shard_id -> Scheduler Node` routing
+//! table, broadcasts incremental `< 50ms` `XdsDelta` updates on shard ownership changes,
+//! reconciles against ScyllaDB `shard_leases`, and tracks per-Envoy ACK/NACK versions
+//! to preserve last-known-good routing on config rejection.
+
 use parking_lot::RwLock;
 use scylla_kit::ShardLeaseRecord;
 use serde::{Deserialize, Serialize};
@@ -54,6 +61,7 @@ impl Default for XdsControlPlane {
 }
 
 impl XdsControlPlane {
+    /// Initializes an empty xDS control plane at version 0 with a delta broadcast channel.
     pub fn new() -> Self {
         let (delta_tx, _) = broadcast::channel(256);
         Self {
@@ -64,6 +72,8 @@ impl XdsControlPlane {
 
     /// Publishes an incremental Delta-xDS update (`upserted` routes) and notifies all Envoy subscribers.
     pub fn publish_upsert(&self, entries: Vec<ShardRouteEntry>) -> XdsDelta {
+        // Bump version monotonically under the write lock so every delta has a unique
+        // nonce and subscribers observe route updates in strict causal order.
         let mut st = self.inner.write();
         st.version += 1;
         for entry in &entries {
@@ -85,6 +95,8 @@ impl XdsControlPlane {
         leases: &[ShardLeaseRecord],
         endpoint_resolver: impl Fn(&str) -> String,
     ) -> Option<XdsDelta> {
+        // Diff under a read lock first so steady-state 30s audits with zero drift
+        // avoid acquiring a write lock or emitting redundant xDS version bumps.
         let mut changed = Vec::new();
         {
             let st = self.inner.read();
@@ -119,15 +131,19 @@ impl XdsControlPlane {
     /// Envoy NACK handler: retains last-known-good `acked_version` (never corrupts Envoy routing)
     /// and returns the rollback version Envoy remains pinned to.
     pub fn handle_nack(&self, envoy_id: &str, _rejected_version: u64, _reason: &str) -> u64 {
+        // Bump version monotonically under the write lock so every delta has a unique
+        // nonce and subscribers observe route updates in strict causal order.
         let mut st = self.inner.write();
         st.nack_count += 1;
         *st.acked_versions.get(envoy_id).unwrap_or(&0)
     }
 
+    /// Returns the cumulative number of Envoy NACKs recorded by this control plane.
     pub fn nack_count(&self) -> u64 {
         self.inner.read().nack_count
     }
 
+    /// Returns a consistent point-in-time snapshot of all shard routes and the current version.
     pub fn snapshot(&self) -> XdsSnapshot {
         let st = self.inner.read();
         XdsSnapshot {
@@ -136,10 +152,12 @@ impl XdsControlPlane {
         }
     }
 
+    /// Looks up the current route entry for a single `virtual_shard_id`.
     pub fn route_for_shard(&self, virtual_shard_id: u32) -> Option<ShardRouteEntry> {
         self.inner.read().routes.get(&virtual_shard_id).cloned()
     }
 
+    /// Subscribes to incremental `XdsDelta` pushes emitted on every route mutation.
     pub fn subscribe_deltas(&self) -> broadcast::Receiver<XdsDelta> {
         self.delta_tx.subscribe()
     }

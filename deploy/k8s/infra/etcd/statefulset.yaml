@@ -53,8 +53,31 @@ spec:
               containerPort: 2379
             - name: peer
               containerPort: 2380
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "2Gi"
           readinessProbe:
             exec:
               command: ["etcdctl", "endpoint", "health"]
-            initialDelaySeconds: 3
+            initialDelaySeconds: 5
             periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["etcdctl", "endpoint", "health"]
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          volumeMounts:
+            - name: etcd-data
+              mountPath: /var/run/etcd
+  volumeClaimTemplates:
+    - metadata:
+        name: etcd-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi

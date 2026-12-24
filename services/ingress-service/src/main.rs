@@ -1,3 +1,8 @@
+//! Ingress Service HTTP binary exposing `/v1/jobs/batchSubmit` and `/v1/jobs/:tenant_id/:job_id/cancel`.
+//!
+//! Automatically wires production backends (ScyllaDB, Redis, Kafka, S3/MinIO) when configured via
+//! environment variables or CLI flags, and falls back to deterministic in-memory stores for local dev.
+
 use anyhow::Result;
 use axum::{
     extract::{Path, State},
@@ -7,10 +12,16 @@ use axum::{
 };
 use chrono::Utc;
 use clap::Parser;
-use ingress_service::claim_check::InMemoryClaimCheckStore;
-use ingress_service::ingress::{IngressService, LocalNodeRouter, SubmitJobItem};
-use kafka_kit::producer::{DispatchProducer, InMemoryProducer, KafkaDispatchProducer};
-use redis_kit::{InMemoryLeaseStore, LeaseStore, RedisLeaseStore};
+use ingress_service::claim_check::{ClaimCheckStore, InMemoryClaimCheckStore, S3ClaimCheckStore};
+use ingress_service::ingress::{
+    HttpNodeRouter, IngressService, LocalNodeRouter, SchedulerNodeRouter, SubmitJobItem,
+};
+use kafka_kit::producer::{
+    DispatchProducer, DualClusterDispatchProducer, InMemoryProducer, KafkaDispatchProducer,
+};
+use redis_kit::{
+    EdgeStore, InMemoryEdgeStore, InMemoryLeaseStore, LeaseStore, RedisEdgeStore, RedisLeaseStore,
+};
 use scheduler_coordinator::xds_server::XdsControlPlane;
 use scylla_kit::{InMemoryShardStore, ScyllaShardStore, ShardStore};
 use std::net::SocketAddr;
@@ -29,8 +40,18 @@ struct Args {
     scylla_contact_points: String,
     #[arg(long, env = "REDIS_URL", default_value = "")]
     redis_url: String,
+    #[arg(long, env = "EDGE_REDIS_URL", default_value = "")]
+    edge_redis_url: String,
+    #[arg(long, env = "S3_ENDPOINT", default_value = "")]
+    s3_endpoint: String,
+    #[arg(long, env = "S3_BUCKET", default_value = "scheduler-claim-check")]
+    s3_bucket: String,
     #[arg(long, env = "KAFKA_BROKERS", default_value = "")]
     kafka_brokers: String,
+    #[arg(long, env = "KAFKA_REALTIME_BROKERS", default_value = "")]
+    kafka_realtime_brokers: String,
+    #[arg(long, env = "SCHEDULER_NODE_PORT", default_value_t = 50051)]
+    scheduler_node_port: u16,
     #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:8080")]
     listen_addr: SocketAddr,
     #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9095")]
@@ -42,6 +63,8 @@ async fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
 
+    // Wire each infrastructure dependency to its production client when configured,
+    // falling back to an in-memory implementation so the binary can run standalone locally.
     let store: Arc<dyn ShardStore> = if args.scylla_contact_points.trim().is_empty() {
         Arc::new(InMemoryShardStore::new())
     } else {
@@ -61,11 +84,56 @@ async fn main() -> Result<()> {
         Arc::new(RedisLeaseStore::connect(&args.redis_url).await?)
     };
 
-    let producer: Arc<dyn DispatchProducer> = if args.kafka_brokers.trim().is_empty() {
+    let bulk_producer: Arc<dyn DispatchProducer> = if args.kafka_brokers.trim().is_empty() {
         Arc::new(InMemoryProducer::new())
     } else {
         Arc::new(KafkaDispatchProducer::new(&args.kafka_brokers)?)
     };
+    let producer: Arc<dyn DispatchProducer> = if args.kafka_realtime_brokers.trim().is_empty() {
+        bulk_producer
+    } else {
+        let rt: Arc<dyn DispatchProducer> =
+            Arc::new(KafkaDispatchProducer::new(&args.kafka_realtime_brokers)?);
+        Arc::new(DualClusterDispatchProducer::new(rt, bulk_producer))
+    };
+
+    let edge_store: Arc<dyn EdgeStore> = if args.edge_redis_url.trim().is_empty() {
+        Arc::new(InMemoryEdgeStore::new())
+    } else {
+        Arc::new(RedisEdgeStore::connect(&args.edge_redis_url).await?)
+    };
+
+    let claim_check: Arc<dyn ClaimCheckStore> = if args.s3_endpoint.trim().is_empty() {
+        Arc::new(InMemoryClaimCheckStore::new())
+    } else {
+        Arc::new(S3ClaimCheckStore::new(&args.s3_endpoint, &args.s3_bucket)?)
+    };
+
+    let router: Arc<dyn SchedulerNodeRouter> = if args.scylla_contact_points.trim().is_empty() {
+        Arc::new(LocalNodeRouter::new())
+    } else {
+        Arc::new(HttpNodeRouter::new(args.scheduler_node_port)?)
+    };
+
+    let xds = XdsControlPlane::new();
+    // Background 500ms xDS route-table sync from authoritative ScyllaDB `scheduler_strong.shard_leases`
+    // so every ingress pod in every AZ routes Band 2/3 pushes & Phase 2 evictions to the live shard owner.
+    let xds_sync = xds.clone();
+    let store_sync = store.clone();
+    let node_port = args.scheduler_node_port;
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+        loop {
+            interval.tick().await;
+            match store_sync.list_shard_leases(None).await {
+                Ok(leases) => {
+                    let _ = xds_sync
+                        .reconcile_from_leases(&leases, |owner| format!("{owner}:{node_port}"));
+                }
+                Err(err) => warn!(error = %err, "ingress xds shard_leases sync error"),
+            }
+        }
+    });
 
     let svc = Arc::new(
         IngressService::new(
@@ -73,13 +141,15 @@ async fn main() -> Result<()> {
             store,
             redis,
             producer,
-            Arc::new(InMemoryClaimCheckStore::new()),
-            XdsControlPlane::new(),
-            Arc::new(LocalNodeRouter::new()),
+            claim_check,
+            xds,
+            router,
         )
+        .with_edge_store(edge_store)
         .with_local_region(args.local_region),
     );
 
+    // Expose Prometheus metrics on a dedicated port to isolate scraping from API traffic.
     let metrics = Arc::new(WorkerMetrics::new()?);
     let metrics_addr = args.metrics_addr;
     tokio::spawn(async move {
@@ -90,8 +160,35 @@ async fn main() -> Result<()> {
 
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        // Public external API: strips any client-supplied `job_id`/`parent_job_id` so regular jobs
+        // always receive a server-minted UUIDv7.
         .route(
             "/v1/jobs/batchSubmit",
+            post(
+                |State(s): State<Arc<IngressService>>, Json(items): Json<Vec<SubmitJobItem>>| async move {
+                    match s
+                        .submit_public_batch(items, Utc::now().timestamp_millis())
+                        .await
+                    {
+                        Ok(res) => (StatusCode::OK, Json(serde_json::json!({ "results": res }))),
+                        Err(e) => {
+                            // Map hard Data Sovereignty fence rejections to HTTP 451 (Unavailable For Legal Reasons)
+                            // so regional edge proxies and clients can distinguish residency violations from bad input.
+                            let status = if e.to_string().contains("SOVEREIGNTY_VIOLATION") {
+                                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+                            } else {
+                                StatusCode::BAD_REQUEST
+                            };
+                            (status, Json(serde_json::json!({ "error": e.to_string() })))
+                        }
+                    }
+                },
+            ),
+        )
+        // Cluster-internal API (Envoy/mTLS restricted to `recurring-engine`): preserves
+        // deterministic UUIDv5 `job_id` and `parent_job_id` for recurring child projections.
+        .route(
+            "/internal/v1/jobs/batchSubmit",
             post(
                 |State(s): State<Arc<IngressService>>, Json(items): Json<Vec<SubmitJobItem>>| async move {
                     match s.submit_batch(items, Utc::now().timestamp_millis()).await {

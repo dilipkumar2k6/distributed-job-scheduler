@@ -1,3 +1,7 @@
+//! Unified Control Plane service coordinating Ingress submission/cancellation, Recurring Engine
+//! schedule management, decoupled read-path queries, DLQ safe replay, SLO burn-rate evaluation,
+//! and Envoy Delta-xDS topology inspection.
+
 use crate::slo::{evaluate_slo_burn_rate, SloEvaluation};
 use crate::store::{AnalyticsSummary, ControlPlaneStore, DlqEntry, JobRecord};
 use anyhow::{anyhow, Result};
@@ -27,6 +31,8 @@ pub struct ControlPlaneService {
 }
 
 impl ControlPlaneService {
+    /// Constructs a `ControlPlaneService` wired to the read-path store, ingress, recurring engine,
+    /// xDS control plane, and Kafka dispatch producer.
     pub fn new(
         store: Arc<ControlPlaneStore>,
         ingress: Arc<IngressService>,
@@ -50,6 +56,8 @@ impl ControlPlaneService {
         now_ms: i64,
     ) -> Result<Vec<SubmitJobResult>> {
         let results = self.ingress.submit_batch(items.clone(), now_ms).await?;
+        // Synchronously index non-deduplicated SUBMITTED events into the read-path store so the
+        // dashboard immediately reflects newly submitted jobs without waiting for Kafka lag.
         for (item, res) in items.iter().zip(results.iter()) {
             if !res.deduplicated {
                 let ev = LifecycleEvent {
@@ -110,8 +118,11 @@ impl ControlPlaneService {
         self.store.analytics_summary()
     }
 
+    /// Evaluates configured dispatch SLOs against current read-path analytics counters.
     pub fn evaluate_slos(&self) -> Vec<SloEvaluation> {
         let s = self.store.analytics_summary();
+        // Exclude in-flight/submitted/cancelled jobs from the availability denominator so only
+        // terminal execution outcomes (completed vs. failed/dead-lettered) drive burn-rate alerts.
         let total = (s.completed + s.failed + s.dead_lettered) as u64;
         let bad = (s.failed + s.dead_lettered) as u64;
         vec![evaluate_slo_burn_rate(
@@ -131,6 +142,8 @@ impl ControlPlaneService {
             .get_dlq_entry(job_id)
             .ok_or_else(|| anyhow!("DLQ entry not found for {job_id}"))?;
 
+        // Reset retry_count to 0 and refresh scheduled_epoch_ms so the replayed job receives a
+        // fresh retry budget on `jobs.dispatch.<tier>` rather than immediately re-entering DLQ.
         let mut env = entry.envelope.clone();
         env.retry_count = 0;
         env.scheduled_epoch_ms = Utc::now().timestamp_millis();

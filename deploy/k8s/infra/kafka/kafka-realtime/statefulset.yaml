@@ -84,11 +84,40 @@ spec:
               value: "2"
             - name: KAFKA_REPLICA_SELECTOR_CLASS
               value: "org.apache.kafka.common.replica.RackAwareReplicaSelector"
+            - name: KAFKA_LOG_DIRS
+              value: "/var/lib/kafka/data"
             - name: CLUSTER_ID
               value: "MkU3OEVBNTcwNTJENDM2Qk"
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          readinessProbe:
+            tcpSocket:
+              port: 9092
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 9092
+            initialDelaySeconds: 45
+            periodSeconds: 15
           volumeMounts:
             - name: rack-info
               mountPath: /var/run/rack
+            - name: kafka-data
+              mountPath: /var/lib/kafka/data
       volumes:
         - name: rack-info
           emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: kafka-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 100Gi

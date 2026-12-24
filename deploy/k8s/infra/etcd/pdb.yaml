@@ -1,0 +1,11 @@
+# Purpose: Preserve 3-AZ etcd Raft quorum (2/3) during voluntary node drains.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: etcd-pdb
+  namespace: scheduler
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: etcd

@@ -1,5 +1,5 @@
 # Purpose: Optional KEDA Kafka-lag ScaledObjects for lag-driven autoscaling (requires KEDA CRDs installed).
-# Invariant: maxReplicaCount <= P (1200 partitions in prod; 12 in local-kind) so zero pods sit idle.
+# Invariant: maxReplicaCount <= P (1200 partitions in prod; 12 locally) so zero pods sit idle.
 # Note: When enabling KEDA on a Deployment, remove its standard HPA from kustomization.yaml (KEDA manages its own HPA).
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject

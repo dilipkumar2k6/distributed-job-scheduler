@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 common-types = { workspace = true }
 kafka-kit = { workspace = true }
+rdkafka = { workspace = true }
 redis-kit = { workspace = true }
 scylla-kit = { workspace = true }
 telemetry-kit = { workspace = true }

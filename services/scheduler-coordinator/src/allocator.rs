@@ -1,3 +1,8 @@
+//! Shard placement, consistent ring hashing, churn budgeting, and orphan detection.
+//!
+//! Encapsulates pure, deterministic allocation logic used by `SchedulerCoordinator`
+//! to place virtual shards with cross-AZ anti-affinity and least-loaded bin-packing.
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +23,8 @@ pub struct NodeMember {
 
 /// Deterministic continuous `[0, u64::MAX]` consistent ring hash for a `virtual_shard_id`.
 pub fn shard_ring_position(virtual_shard_id: u32) -> u64 {
+    // Prefix with a domain separator to avoid hash collisions with other ring namespaces,
+    // then map the top 64 bits of SHA-256 uniformly onto the continuous ring.
     let mut hasher = Sha256::new();
     hasher.update(b"virtual_shard:");
     hasher.update(virtual_shard_id.to_be_bytes());
@@ -36,6 +43,8 @@ pub fn select_target_node<'a>(
     exclude_node_id: Option<&str>,
     avoid_az: Option<&str>,
 ) -> Option<&'a NodeMember> {
+    // Filter out draining nodes, the explicitly excluded node (e.g., crashed owner),
+    // and any node already at or above its configured shard capacity.
     let eligible: Vec<&NodeMember> = nodes
         .iter()
         .filter(|n| !n.draining)
@@ -47,7 +56,8 @@ pub fn select_target_node<'a>(
         return None;
     }
 
-    // Prefer cross-AZ target if available (AZ anti-affinity for HA failover)
+    // Prefer a cross-AZ target when available (AZ anti-affinity for HA failover),
+    // falling back to same-AZ candidates only if no other AZ has capacity.
     let cross_az: Vec<&NodeMember> = match avoid_az {
         Some(az) => {
             let filtered: Vec<&NodeMember> = eligible
@@ -64,6 +74,8 @@ pub fn select_target_node<'a>(
         None => eligible,
     };
 
+    // Bin-pack by normalized shard utilization first, then CPU load, with node_id
+    // as a deterministic tie-breaker to prevent placement oscillation.
     cross_az.into_iter().min_by(|a, b| {
         let load_a = (a.assigned_shards as f64) / (a.max_shards_capacity.max(1) as f64);
         let load_b = (b.assigned_shards as f64) / (b.max_shards_capacity.max(1) as f64);
@@ -85,6 +97,7 @@ pub fn max_rebalance_budget(total_shards: usize, max_rebalance_pct_per_min: f64)
     if total_shards == 0 {
         return 0;
     }
+    // Always allow at least 1 shard when non-empty so small clusters can still rebalance.
     (((total_shards as f64) * max_rebalance_pct_per_min).ceil() as usize).max(1)
 }
 

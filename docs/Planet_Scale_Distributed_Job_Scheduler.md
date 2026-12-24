@@ -20,7 +20,7 @@
   - [6.1 Fast-Path & Ephemeral Protocols: Complete ScyllaDB Bypass (Bands 1 & 2)](#61-fast-path--ephemeral-protocols-complete-scylladb-bypass-bands-1--2)
   - [6.2 Read-After-Write (RAW) Consistency Barrier & Dual-Redis Ingress](#62-read-after-write-raw-consistency-barrier--dual-redis-ingress)
   - [6.3 High-Throughput Buffered Ingestion at 100B Scale (Bands 3 & 4)](#63-high-throughput-buffered-ingestion-at-100b-scale-bands-3--4)
-- [7. The In-Memory Scheduling Core: 4-Tier Hierarchical Timing Wheels](#7-the-in-memory-scheduling-core-4-tier-hierarchical-timing-wheels)
+- [7. The In-Memory Scheduling Core: Lean 2-Tier Hierarchical Timing Wheel](#7-the-in-memory-scheduling-core-lean-2-tier-hierarchical-timing-wheel)
   - [7.1 Multi-Tier Cascade Mechanics](#71-multi-tier-cascade-mechanics)
   - [7.2 Architectural Trade-Off: 2-Tier Lean Core vs. 4-Tier Generalized Core](#72-architectural-trade-off-2-tier-lean-core-vs-4-tier-generalized-core)
   - [7.3 Operation Lifecycle](#73-operation-lifecycle)
@@ -556,43 +556,43 @@ CREATE TABLE async_tier_global.job_lookup (
 
 ---
 
-## 7. The In-Memory Scheduling Core: 4-Tier Hierarchical Timing Wheels
+## 7. The In-Memory Scheduling Core: Lean 2-Tier Hierarchical Timing Wheel
 
-Once tasks enter the imminent execution horizon (the next 30 minutes), disk-based polling becomes too slow and expensive. We migrate imminent tasks into an in-memory **Hierarchical Timing Wheel (HTW)**.
-
+Once tasks enter the imminent execution horizon (the next **30 minutes**), disk-based polling becomes too slow and expensive. We migrate imminent tasks into an in-memory **Lean 2-Tier Hierarchical Timing Wheel (HTW)** (`services/scheduler-node/src/wheel.rs`).
 
 ![4-Tier Hierarchical Timing Wheel Data Structure & Memory Anatomy](assets/hierarchical_timing_wheel_architecture.png)
 
-### 7.1. Multi-Tier Cascade Mechanics
-* **Sub-Second `Wheel 0` Ring (Priority Tier 0 Precision)**: 100 buckets, resolution **$10\text{ms}$** (covers 1 second). Only **Priority Tier 0** tasks entering their final execution second ($T - 1\text{s}$) cascade from Wheel 1 into `Wheel 0` (at negligible CPU cost: 100 ticks/sec), eliminating 500–1,000ms whole-second quantization drift and guaranteeing **$P50 < 5\text{ms},\ P99 < 20\text{ms}$** dispatch precision even for delayed Band 2–4 Tier-0 jobs. (Priority Tier 1 tasks dispatch at 100ms sub-bucket intervals; Tier 2 dispatches on the 1-second Wheel 1 tick.)
-* **Wheel 1 (Seconds)**: 60 buckets, resolution $1\text{ second}$. Directly connected to `Wheel 0` (for Tier 0) and the Dispatcher (for Tiers 1 & 2).
-* **Wheel 2 (Minutes)**: 60 buckets, resolution $1\text{ minute}$. Covers up to 1 hour.
-* **Wheel 3 (Hours)**: 24 buckets, resolution $1\text{ hour}$. Covers up to 24 hours.
-* **Wheel 4 (Days)**: 30 buckets, resolution $1\text{ day}$. Covers up to 30 days.
+### 7.1. Production 2-Tier Wheel Mechanics (Why Only 2 Tiers — Not 4+)
+Our production Scheduler Node intentionally implements **only 2 timing wheel tiers** (`Wheel 0` + `Wheel 1`) rather than a 4-tier (Seconds/Minutes/Hours/Days) hierarchy:
+* **`Wheel 0` (Sub-Second Ring — Tier-0 Precision)**: `100` buckets × `10ms` tick = **`1 second`**. Only imminent tasks entering their final execution second ($T - 1\text{s}$) cascade from `Wheel 1` into `Wheel 0` (100 ticks/sec, negligible CPU), eliminating 500–1,000ms whole-second quantization drift and guaranteeing **$P50 < 5\text{ms},\ P99 < 20\text{ms}$** dispatch precision for Priority Tier 0.
+* **`Wheel 1` (Seconds Ring — Full 60-Minute Horizon)**: `3,600` buckets × `1s` tick = **`60 minutes`** (`3,600s`). Holds 100% of Band 2 (`1s–10s`), Band 3 (`10s–30m`), and Band 4 (`T - 30m` pre-staged) tasks directly in RAM with **2× headroom** over our 30-minute staging window.
 
-### 7.2. Architectural Trade-Off: 2-Tier Lean Core vs. 4-Tier Generalized Core
+**Why We Only Need 2 Tiers (and NOT Hours/Days Wheels):**
+1. **In-Memory Horizon Is Strictly 30 Minutes (`T_now → T_now + 30m`)**: Because `Wheel 0` (`1s`) + `Wheel 1` (`60m`) already covers **2× our entire in-memory staging window**, Hours (`Wheel 2`) and Days (`Wheel 3`) wheels would sit **100% empty** in steady state.
+2. **Long-Horizon Jobs (`> 30m` up to `30 days`) Belong on ScyllaDB NVMe, Not RAM**: Holding 100B multi-day jobs in volatile RAM would explode memory cost and break our `< 1.5s` crash-recovery rehydration SLO. Instead, ScyllaDB (`scheduler.scheduled_jobs`) stores them cheaply on NVMe, and each Scheduler Node's **In-Process Band 4 Frontier Loader** (`services/scheduler-node/src/feeders.rs`) pulls upcoming jobs into `Wheel 1` at `T - 30m` strictly for the `virtual_shard_id`s that node owns.
+3. **Single-Hop Cascade (Zero Cascade Storms)**: Every task cascades **at most once** (`Wheel 1 → Wheel 0` at `T - 1s`), eliminating multi-level cascade chains (`Days → Hours → Minutes → Seconds`) and keeping the Rust tick loop lock-free, 64-byte cache-aligned, and free of tail-latency spikes.
 
-At any wall-clock time $T$, the steady-state Loader scans ScyllaDB exclusively for the upcoming **30-minute window $(T, T + 30\text{m})$** (with only a minor $T-5\text{s}$ I/O pipelining cushion to mask CQL read latency). Because every loaded task has $\Delta t \le 30\text{m}$, **Wheel 1 (Seconds, 60s) and Wheel 2 (Minutes, 60m)** hold 100% of staged persistent jobs in slots $0\dots 30$ with zero wheel overflow.
+### 7.2. Architectural Trade-Off: 2-Tier Lean Core (Implemented) vs. 4-Tier Generalized Core
+
+At any wall-clock time $T$, the steady-state Band 4 Loader scans ScyllaDB exclusively for the upcoming **30-minute window $(T, T + 30\text{m})$**. Because every staged task has $\Delta t \le 30\text{m}$, **`Wheel 0` (`10ms × 100 = 1s`) + `Wheel 1` (`1s × 3,600 = 60m`)** hold 100% of staged jobs with zero overflow.
 
 ![Hierarchical Timing Wheel: 30-Minute Lookahead Horizon & 2-Tier vs. 4-Tier Architecture](assets/timing_wheel_2tier_vs_4tier_lookahead_architecture.png)
 
-| Architectural Dimension | 2-Tier HTW (Seconds + Minutes) | 4-Tier HTW (+ Hours & Days) | Architectural Assessment |
+| Architectural Dimension | **2-Tier Lean Core (`10ms` + `1s × 3,600`) — Implemented** | 4-Tier Generalized Core (+ Hours & Days) | Architectural Assessment |
 | :--- | :--- | :--- | :--- |
-| **Lookahead Window Supported** | Up to **$60\text{ minutes}$** ($\Delta t < 3,600\text{s}$) | Up to **$30\text{ days}$** | 2-Tier easily covers the 30m window. |
-| **Cascade Complexity** | **Low**: Single stage (Wheel 2 $\to$ Wheel 1) | **Medium**: Multi-tier (W4 $\to$ W3 $\to$ W2 $\to$ W1) | 2-Tier eliminates upper-tier cascade overhead in steady state. |
-| **Ephemeral Timers / DB Maintenance** | Limited to $\le 60\text{m}$ | Up to **30 days** in RAM / **4–12h** DB outage buffer | Upper tiers remain available at $< 1\text{ KB}$ overhead for RAM-only timers and `LOADER_HORIZON` expansion during DB maintenance. |
+| **Lookahead Window Supported** | Up to **$60\text{ minutes}$** ($\Delta t < 3,600\text{s}$) | Up to **$30\text{ days}$** | 2-Tier covers **2×** our 30m in-memory window. |
+| **Cascade Complexity** | **Single hop**: `Wheel 1 → Wheel 0` at $T - 1\text{s}$ | **Multi-hop**: `W4 → W3 → W2 → W1 → W0` | Eliminates multi-tier cascade storms & lock contention. |
+| **Long-Horizon (`> 30m`) Handling** | Stored on ScyllaDB NVMe; pulled by each node's **Band 4 Frontier Loader** at $T - 30\text{m}$ | Held in volatile RAM (high cost & slow failover) | Keeps RAM footprint small & crash recovery `< 1.5s`. |
 
-* **Default Production Profile**: The engine deploys the lean **2-Tier Core (Wheels 1 & 2)** for standard 30-minute persistent staging, while retaining Wheels 3 & 4 for non-persistent ephemeral timers and emergency DB-maintenance horizon expansion.
+* **Production Implementation**: We deploy the **2-Tier Lean Core (`Wheel 0` + `Wheel 1`)** in production (`services/scheduler-node/src/wheel.rs`). Upper Hours/Days tiers are unnecessary unless the in-memory horizon is ever expanded past 60 minutes (e.g., 4–12h DB-maintenance buffering).
 
 ### 7.3. Operation Lifecycle
-1. **Insertion**: Calculate delay $\Delta t = T_{\text{sched}} - \text{Now}()$. 
-   * If $\Delta t < 60\text{s}$, insert directly into the corresponding slot of Wheel 1: $\text{slot} = (\text{current\_sec} + \Delta t) \pmod{60}$.
-   * If $60\text{s} \le \Delta t < 3,600\text{s}$, insert into Wheel 2.
-   * If $3,600\text{s} \le \Delta t < 86,400\text{s}$, insert into Wheel 3.
-   * Otherwise, insert into Wheel 4.
-2. **Ticking & Cascading**: A dedicated hardware timer ticks Wheel 1 every 1 second.
-   * When Wheel 1 completes a full 60-second revolution, Wheel 2 advances 1 slot. All tasks in that Wheel 2 slot are **cascaded** down and re-hashed into Wheel 1 slots ($O(K)$ where $K$ is the number of tasks in that single minute).
-   * Cascading happens asynchronously in a background worker pool to prevent stalling the main tick thread.
+1. **Insertion**: Calculate delay $\Delta t = T_{\text{sched}} - \text{Now}()$.
+   * If $\Delta t < 1\text{s}$, insert directly into `Wheel 0` (`10ms` slot).
+   * If $1\text{s} \le \Delta t < 3,600\text{s}$, insert directly into `Wheel 1` (`1s` slot: `(current_sec + Δt) % 3600`).
+   * Tasks with $\Delta t > 30\text{m}$ remain on ScyllaDB NVMe (`ColdScan`) until the Band 4 Frontier Loader pulls them into `Wheel 1` at $T - 30\text{m}$.
+2. **Ticking & Single-Hop Cascading**: A monotonic timer ticks `Wheel 0` every `10ms` and `Wheel 1` every `1s`.
+   * On each 1-second `Wheel 1` tick, tasks in the expiring slot cascade once into `Wheel 0` (for Tier-0 `10ms` precision) or dispatch directly to Kafka (for Tiers 1 & 2).
 
 ### 7.4. Background Cascade Worker Pool Architecture
 
@@ -921,31 +921,21 @@ To achieve absolute linearizability and zero duplicate dispatches at 10+ billion
 
 ---
 
-#### 8.4.2. Use Case 2: Storage Checkpoint & Watermark Rollback Prevention (ScyllaDB LWT)
-* **The Hazard**: Scheduler nodes periodically commit their progress watermark to ScyllaDB (`async_tier_global.shard_progress`). If Node A experiences network buffering right before crashing, its stale checkpoint write (`last_dispatched_watermark_ms = 14:02:10`) might arrive at ScyllaDB *after* Node B has already taken over, rehydrated, and committed a newer watermark (`14:02:25`). If written unchecked, Node A's delayed write would roll back the shard's progress, causing catastrophic duplicate re-fetching during future recoveries.
+#### 8.4.2. Use Case 2: Storage Checkpoint & Watermark Rollback Prevention (ScyllaDB `2026.2` Strongly Consistent Tables)
+* **The Hazard**: Scheduler nodes periodically commit their progress watermark to ScyllaDB (`scheduler_strong.shard_progress`). If Node A experiences network buffering right before crashing, its stale checkpoint write (`last_dispatched_watermark_ms = 14:02:10`) might arrive at ScyllaDB *after* Node B has already taken over, rehydrated, and committed a newer watermark (`14:02:25`). If written unchecked, Node A's delayed write would roll back the shard's progress, causing catastrophic duplicate re-fetching during future recoveries.
 * **The Enforcement**:
-  Watermark updates utilize **ScyllaDB Lightweight Transactions (Paxos LWT)** conditioned on the fencing token:
-  ```sql
-  UPDATE async_tier_global.shard_progress
-  SET last_dispatched_watermark_ms = :new_watermark_ms,
-      lease_fencing_token = 102,
-      lease_owner = 'sched-node-b'
-  WHERE tenant_id = 'payments-service'
-    AND shard_id = 'payments-service:2026-11-15-14:42'
-  IF lease_fencing_token <= 102;
-  ```
-  When Node A's delayed packet arrives with `lease_fencing_token = 101`, ScyllaDB evaluates `101 <= 102` against the database's current state (`102`). Because Node B already updated the token to `102` with owner `sched-node-b`, any write carrying a lower token or mismatched generation is rejected atomically by the Paxos engine.
+  `scheduler_strong.shard_leases` and `scheduler_strong.shard_progress` reside in our **ScyllaDB `2026.2` Strongly Consistent Keyspace (`consistency = 'global'`, Per-Tablet Raft Groups)** rather than legacy multi-RTT Paxos LWTs. Every read and write flows linearly through the tablet's elected Raft leader across the region's 3 AZs (`2/3` majority, 1 RTT `< 1.5ms`). Before advancing a watermark or shard lease, the writer verifies monotonic `lease_fencing_token` against the linearizable Raft state — rejecting any stale token (`101 < 102`) without multi-phase Paxos storms.
 
 * **Scheduler Coordinator's Critical Architectural Dependency on ScyllaDB**:
-  A common misconception in distributed control plane design is assuming Scheduler Coordinator operates in complete isolation from persistent storage. In our architecture, **Scheduler Coordinator and its Scheduler fleet fundamentally depend on ScyllaDB as the durable source of truth** across three mission-critical operational surfaces:
-  1. **Authoritative Shard Lease Registry (`async_tier_global.shard_leases`)**:
-     * Scheduler Coordinator persists active compute node assignments, lease expirations, and monotonic fencing tokens directly into ScyllaDB.
-     * When Scheduler Coordinator boots, elects a new Raft leader, or recovers from a control-plane network partition, it hydrates the global shard topology directly from ScyllaDB's replicated partition tables.
-  2. **High-Frequency Watermark Checkpointing (`async_tier_global.shard_progress`)**:
-     * Active Scheduler hosts commit their dispatched progress timestamps every 500ms into ScyllaDB using conditional Paxos Lightweight Transactions (LWT).
-     * This ensures that progress state is durably decoupled from scheduler node volatile memory.
+  In our architecture, **Scheduler Coordinator and its Scheduler fleet fundamentally depend on ScyllaDB (`scheduler_strong`) as the durable linearizable source of truth** across three mission-critical operational surfaces:
+  1. **Authoritative Shard Lease Registry (`scheduler_strong.shard_leases`)**:
+     * Scheduler Coordinator persists active compute node assignments, lease states, and monotonic fencing tokens directly into `scheduler_strong.shard_leases` (Per-Tablet Raft).
+     * When Scheduler Coordinator boots or elects a new leader via regional 3-AZ **`etcd` Raft**, it hydrates the global shard topology directly from `scheduler_strong.shard_leases` and pushes Envoy Delta-xDS (`:18000`).
+  2. **High-Frequency Watermark Checkpointing (`scheduler_strong.shard_progress`)**:
+     * Active Scheduler hosts commit their dispatched progress timestamps every 500ms into `scheduler_strong.shard_progress` (linearizable Per-Tablet Raft commits).
+     * This ensures progress state is durably decoupled from scheduler node volatile memory.
   3. **Crash Recovery & Fast Rehydration (< 2.0s)**:
-     * When Scheduler Coordinator reassigns a shard from a crashed node to a healthy standby host (Node B), Node B queries `async_tier_global.shard_progress` to fetch the exact millisecond watermark, then scans ScyllaDB task tables starting from that watermark, resuming clock ticking with zero dropped or duplicate jobs.
+     * When Scheduler Coordinator reassigns a shard from a crashed node to a healthy standby host (Node B), Node B queries `scheduler_strong.shard_progress` to fetch the exact millisecond watermark, scans `scheduler.scheduled_jobs` starting from that watermark, pre-filters against `scheduler-idemp-redis`, and resumes clock ticking with zero dropped or duplicate jobs.
 
 ![Scheduler Coordinator & ScyllaDB Integration: Durable Lease Registry, Watermark Checkpointing & Rollback Defense](assets/shard_manager_scylladb_watermark_checkpoint_architecture.png)
 
@@ -1420,56 +1410,51 @@ The following diagram illustrates the production deployment topology: a Multi-Av
 ### 12.1. The Multi-Availability Zone Design: Fault Domain Isolation within a Region
 **Why Scheduling Stays Inside One Region**: A network round-trip across continents takes **70–100ms**—already $4\times$ slower than our **$20\text{ms}$ P99 dispatch target**. Because of this physical speed-of-light limit, every hot scheduling loop (ingress routing, timing wheel ticks, shard leases, and worker heartbeats) runs **strictly inside a single cloud region**, where Availability Zones sit **$< 1\text{ms}$ apart**.
 
-Each geographic region (e.g., `us-central1` or `europe-west3`) operates as a self-contained **3-Availability-Zone Cell** (`Zone 1: us-central1-a`, `Zone 2: us-central1-b`, `Zone 3: us-central1-c`) where every zone hosts a symmetrical slice of the full stack—so losing an entire zone is absorbed automatically with zero data loss and zero cross-region failover:
+Each of our **5 sovereign regions across 2 legal jurisdictions** (**US**: `us-east1`, `us-central1`, `us-west1`; **EU**: `europe-west1`, `europe-east1` — **15 Availability Zones total**) operates as a self-contained **3-Availability-Zone Cell** where every zone hosts a symmetrical slice of the full stack — so losing an entire zone is absorbed automatically with zero data loss and zero cross-region failover:
 
 
 
-### 12.1.1. Zonal Ingress & Load Balancing (Anycast DNS, External NLB & Envoy Gateways)
+### 12.1.1. Zonal Ingress & Load Balancing (Sovereign Envoy Geo-LB, External NLB & Envoy Gateways)
 
 ![12.1.1 Zonal Ingress & Load Balancing (Multi-AZ & Data Sovereignty)](assets/zonal_1_ingress_load_balancing.png)
 
-* **Multi-AZ Resilience**: Global Anycast DNS (Cloudflare / Google Cloud DNS) routes client gRPC traffic to the nearest region's External Network Load Balancer (Google Cloud Load Balancing). The NLB performs `< 500ms` health checks and distributes traffic round-robin across stateless **Envoy API Gateway** DaemonSets and local **Dual-Redis** instances (`envoy-rls-redis` + `scheduler-edge-redis`) deployed symmetrically in all three Availability Zones. If Zone 1 fails, the NLB drains it in `< 500ms` and shifts 100% of ingress to Zones 2 and 3.
-* **Data Sovereignty Enforcement**: Global Geo-DNS routes tenants directly to their contractual regional cell (`europe-west3` for EU/GDPR, `us-central1` for US/CCPA). As a hard defense-in-depth gate, Envoy validates every request's signed tenant `home_region` JWT claim at admission—immediately rejecting or redirecting misrouted cross-border requests *before* any payload touches Redis or Kafka *(see [Section 12.5](#125-global-edge-routing-deep-dive-geo-dns-vs-anycast--regional-external-nlb) for how Geo-DNS, Anycast, and Regional External NLBs work together across layers)*.
+* **Multi-AZ Resilience**: Global Anycast DNS + **Sovereign Envoy Geo-LB** (`deploy/k8s/geo-lb/`) route client traffic strictly within the tenant's legal jurisdiction (**US pool**: `us-east1 → us-central1 → us-west1`; **EU pool**: `europe-west1 → europe-east1` — never crossing US ↔ EU). Inside each region, the External NLB performs `< 500ms` health checks and distributes traffic round-robin across stateless **Envoy API Gateway** pods and local **Dual-Redis** clusters (`envoy-rls-redis` + `scheduler-edge-redis`) deployed symmetrically across all three Availability Zones.
+* **Data Sovereignty Enforcement (`HTTP 451`)**: As a hard defense-in-depth gate, `ingress-service` validates every request's residency claim against the regional cell's jurisdiction — immediately rejecting misrouted cross-border requests with **`HTTP 451 Unavailable For Legal Reasons`** *before* any payload touches Redis, Kafka, or ScyllaDB *(see [Section 12.5](#125-global-edge-routing-deep-dive-geo-dns-vs-anycast--regional-external-nlb))*.
 
-### 12.1.2. Multi-Availability Zone Kafka Fabric (Rack-Aware RF=3 Streaming)
+### 12.1.2. Multi-Availability Zone Kafka Fabric (2 Physically Isolated 3-AZ KRaft Clusters per Region)
 
 ![12.1.2 Multi-AZ Kafka Fabric (Rack-Aware RF=3 & Data Sovereignty)](assets/zonal_2_kafka_rack_aware_fabric.png)
 
 ![12.1.2b Symmetrical Multi-AZ Kafka Partition Leadership Across All 3 Zones](assets/zonal_2b_kafka_symmetric_3az_leaders.png)
 
-* **Multi-AZ Resilience**: Every Kafka broker for `jobs.ingress.buffered`, `jobs.staging.ephemeral`, `jobs.dispatch.<tier>`, `jobs.recurring.project`, and `jobs.events.lifecycle` sets `broker.rack` to its physical Availability Zone (e.g., `broker.rack=us-central1-a`). With Replication Factor 3 (`RF=3`), Kafka's rack-aware replica placement guarantees the 3 replicas of every partition span **3 distinct Availability Zones**. Paired with `min.insync.replicas=2` and `acks=all`, losing an entire AZ drops at most 1 replica while the 2 surviving ISR brokers elect a new leader in `< 500ms` with zero data loss. Setting `client.rack` on consumers enables local-AZ follower fetching, eliminating cross-AZ egress cost and jitter.
-* **Symmetrical Multi-AZ Partition Leadership**: While the first diagram traces a single partition's `RF=3` fan-out from Zone 1, the second diagram illustrates the full **active-active symmetry** across the region: the exact same multi-zone topology runs concurrently for partitions led in **every** Availability Zone (`Zone 1` leads `P0`, `Zone 2` leads `P1`, `Zone 3` leads `P2`, and each zone holds `ISR` followers for the other `2/3` of partitions). Because no single zone is a primary hotspot, losing any Availability Zone shifts only `1/3` of partition leaders to surviving ISR brokers in `< 500ms` while the remaining `2/3` continue serving uninterrupted.
-* **Per-Partition Isolation & Leadership Failover (e.g., When Zone 2 Leads Both `P0` and `P1` During a Zone 1 Outage)**: If `us-central1-a` (`Zone 1`) fails and Kafka's **KRaft Controller** elects a surviving ISR broker in `Zone 2` as the new leader for `P0`, Zone 2 simultaneously leads both `P0` and `P1` with strict data and traffic isolation guaranteed by three Kafka mechanisms:
-  1. **Physically Isolated Per-Partition Logs (`LogManager`)**: On every broker, each partition is stored as an independent append-only log directory on NVMe (`<topic>-0/` for `P0`, `<topic>-1/` for `P1`), each with its own segment files (`.log`), offset/time indexes (`.index`/`.timeindex`), Log End Offset (`LEO`), and High Watermark (`HW`). Writes to `P0` and `P1` on Zone 2 never share a log or mix data.
-  2. **Authoritative KRaft Metadata & Producer Partitioning**: The **KRaft Controller** updates cluster metadata (`P0 leader -> Zone 2`, `ISR = [Zone 2, Zone 3]`). Producers refresh metadata within `< 100ms` on `NOT_LEADER_OR_FOLLOWER` and continue routing `P0`-keyed messages strictly to `P0` on Zone 2 and `P1`-keyed messages strictly to `P1` on Zone 2.
-  3. **Independent Cross-AZ Replication & Automatic Rebalance**: `Zone 3`'s `ReplicaFetcher` independently replicates `P0`'s log into Zone 3's `<topic>-0/` and `P1`'s log into Zone 3's `<topic>-1/`, keeping `acks=all` + `min.insync.replicas=2` satisfied across both surviving zones. When `Zone 1` recovers and catches up to the `ISR`, **Preferred Leader Election** (`auto.leader.rebalance.enable=true`) automatically moves `P0` leadership back to Zone 1, restoring the `1/3` load balance.
-* **Data Sovereignty Enforcement**: Each sovereign region runs a VPC-isolated Kafka cluster—task payloads for GDPR/CCPA-locked tenants never cross regional network boundaries. Cross-region **Kafka MirrorMaker 2** explicitly excludes sovereign topics and replicates only opt-in multi-region DR tenants.
+* **Workload Isolation via 2 Dedicated 3-AZ KRaft Clusters per Region (10 Clusters Across 5 Regions)**: To guarantee that bulk backlogs, `.deferred` retry storms, DLQ dumps, and ClickHouse OLAP streams can never evict page cache or stall sub-20ms Tier-0 dispatches, every region deploys **two physically isolated Apache Kafka `3.8` (KRaft, ZooKeeper-less) clusters** (`deploy/k8s/infra/kafka/`):
+  1. **`kafka-realtime`** (`100Gi` NVMe/broker): Dedicated exclusively to `jobs.dispatch.tier0` and `jobs.staging.ephemeral`.
+  2. **`kafka-bulk`** (`200Gi` NVMe/broker): Hosts the remaining 11 topics (`jobs.dispatch.tier{1,2}`, `*.deferred`, `jobs.dlq.*`, `jobs.ingress.buffered`, `jobs.recurring.project`, `jobs.events.lifecycle`).
+* **Multi-AZ Resilience & KIP-392 Local-AZ Fetching**: Every broker resolves its physical AZ (`broker.rack`) via the `resolve-az-rack` `initContainer` and enables `RackAwareReplicaSelector` (**KIP-392**). With `RF=3`, `min.insync.replicas=2`, `acks=all`, and `PodDisruptionBudget` (`minAvailable: 2`), losing an entire AZ shifts only `1/3` of partition leaders in `< 500ms` with zero data loss, while `dispatch-worker` pods set `client.rack` to fetch from same-AZ ISR followers with zero cross-AZ read egress *(see [KAFKA_ARCHITECTURE.md](KAFKA_ARCHITECTURE.md))*.
+* **Data Sovereignty Enforcement**: Each sovereign region runs VPC-isolated `kafka-realtime` and `kafka-bulk` clusters — task payloads for GDPR/CCPA-locked tenants never cross borders. Opt-in **MirrorMaker 2** replicates strictly within the same jurisdiction.
 
-### 12.1.3. Rack-Aware Distributed Storage (ScyllaDB NVMe Multi-AZ)
+### 12.1.3. Rack-Aware Distributed Storage (ScyllaDB `2026.2` 3-Plane Hybrid Multi-AZ)
 
 ![12.1.3 Rack-Aware ScyllaDB Storage (Parallel Leaderless LOCAL_QUORUM & Sovereignty)](assets/zonal_3_scylladb_rack_aware_storage.png)
 
 ![12.1.3b Symmetrical Multi-AZ ScyllaDB & Multi-Region Data Sovereignty (US & EU)](assets/zonal_3b_scylladb_symmetric_3az_coordinators.png)
 
-* **Multi-AZ Resilience (Leaderless Peer-to-Peer Parallel Fan-Out — No Separate Coordinator Tier)**: ScyllaDB is completely **leaderless** (no primary leader and **no separate coordinator proxy node**). Using `GossipingPropertyFileSnitch` (`rack1 -> us-central1-a`, `rack2 -> us-central1-b`, `rack3 -> us-central1-c`) and `NetworkTopologyStrategy` (`RF=3`), **any replica node** can serve as Coordinator for a request. With a token-aware driver (`TokenAwarePolicy` + local-AZ preference), the client sends the request **directly to the local-AZ replica node itself (e.g., Replica 1 in Zone 1)**, which acts as **both Coordinator and local replica**:
-  - **Parallel `LOCAL_QUORUM` Writes (`W=2`)**: Replica 1 (acting as Coordinator) writes directly to its own local NVMe shard (`ACK #1`, zero extra hop) **while fanning out the mutation in parallel** to Replica 2 (`Zone 2`) and Replica 3 (`Zone 3`)—returning `OK` as soon as **1 remote replica ACKs** (`Local ACK #1 + 1 Remote ACK = W=2`, `< 1ms` inter-AZ). If any zone goes dark, clients route to a surviving replica in Zone 2 or Zone 3 as Coordinator and satisfy `W=2` with **0 seconds of downtime**, while buffering bounded **Hinted Handoffs** for the offline rack.
-  - **Parallel `LOCAL_QUORUM` Reads (`R=2`)**: Replica 1 (acting as Coordinator) reads the full row locally (`Full Data Read`, zero network hop) **in parallel with 1 lightweight Digest Checksum Read** to Replica 2 (`Zone 2`), with speculative retry to Replica 3 (`Zone 3`) on tail-latency spikes. Matching hashes return immediately; mismatches trigger background **Read Repair** (Last-Write-Wins timestamp reconciliation).
-* **Symmetrical Multi-AZ Peer-to-Peer Coordination**: While the first diagram isolates a single request originating in Zone 1, the second diagram shows how this exact multi-zone topology operates **symmetrically across all three zones simultaneously**: Zone 1's local ScyllaDB nodes coordinate Zone 1 traffic (`Req A`) while acting as `LOCAL_QUORUM` replicas for Zones 2 and 3; Zone 2 coordinates Zone 2 traffic (`Req B`) while replicating Zones 1 and 3; and Zone 3 coordinates Zone 3 traffic (`Req C`) while replicating Zones 1 and 2. Every AZ serves local reads and writes with zero extra coordinator hop and zero single-zone leader bottleneck.
-* **How Data Sovereignty Is Implemented in Multi-AZ ScyllaDB**:
-  1. **Physically Air-Gapped Regional Clusters (No Global Ring)**: Each legal jurisdiction runs its own independent, VPC-isolated 3-AZ ScyllaDB cluster (e.g., all 3 racks of `europe-west3` in Frankfurt for EU/GDPR, or all 3 racks of `us-central1` for US/CCPA). There is no cross-region gossip ring joining sovereign EU and US clusters.
-  2. **Region-Pinned `NetworkTopologyStrategy` Keyspaces**: Keyspaces explicitly restrict replication exclusively to the local datacenter (`CREATE KEYSPACE async_tier_eu WITH replication = {'class': 'NetworkTopologyStrategy', 'europe-west3': 3}` and `async_tier_us` pinned to `{'us-central1': 3}`). Because no foreign datacenter exists in the replication map, peer-to-peer `LOCAL_QUORUM` fan-out across Zones 1, 2, and 3 can never replicate a row outside the region.
-  3. **Edge JWT Gate & Local-Cluster IAM Binding**: Global Geo-DNS routes tenants to their contractual region, Envoy validates the signed `home_region` JWT claim at admission, and regional Ingestion Consumers / Scheduler Loaders hold mTLS/IAM credentials scoped solely to their local regional ScyllaDB cluster.
-  4. **Region-Bound KMS Encryption & Disabled Cross-Region CDC/Backups**: All NVMe SSTables, commit logs, and automated snapshots are encrypted with region-locked Cloud KMS Customer Managed Keys (CMKs) supporting GDPR crypto-shredding, while cross-region CDC is disabled and backups are restricted strictly to in-region object storage buckets.
+* **3-Plane Hybrid ScyllaDB `2026.2` Architecture (1 Independent 3-AZ Cluster per Region = 5 Clusters Total)**: Inside each region, a single 3-AZ ScyllaDB `2026.2` cluster (`scylla-0`, `scylla-1`, `scylla-2` with `GossipingPropertyFileSnitch`, `resolve-az-rack`, `100Gi` PVCs, and `minAvailable: 2` PDB) cleanly separates three planes *(see [SCYLLADB_ARCHITECTURE.md](SCYLLADB_ARCHITECTURE.md) for full read/write mechanics & why per-region clusters beat Multi-DC per jurisdiction)*:
+  1. **Data Plane (`:9042` CQL, `:19042` Shard-Aware CQL — Dual Keyspaces)**:
+     - **`scheduler` (Leaderless Tablets + `LOCAL_QUORUM` `W=2`/`R=2` + TWCS + CDC-compatible)**: Stores `scheduled_jobs` and `job_lookup`. Any local-AZ node coordinates writes (`1` local NVMe ACK + `1` cross-AZ ACK `< 1ms`) and reads (`1` local full-row read + `1` ~32-byte remote digest checksum).
+     - **`scheduler_strong` (Per-Tablet Raft Strongly Consistent Tables, `consistency = 'global'`)**: Stores `shard_leases`, `shard_progress`, and `recurring_job_definitions`. Each tablet elects a Raft leader across the 3 local AZs, committing linearizable updates in **1 RTT (`< 1.5ms`)** without multi-phase Paxos LWT storms.
+  2. **Control Plane (`:7000`/`:7001` Raft Group 0, `:10000` Local REST)**: Mandatory Raft Group 0 (`2/3` AZ majority) serializes DDL, node membership, and dynamic Tablet placement across the 3 AZs.
+  3. **Management Plane (Regional `scylla-manager` `:5080`/`:5090` + Per-Pod `scylla-manager-agent` `:10001`)**: Strictly regional Management Plane automating throttled 3-AZ anti-entropy repairs, zero-downtime incremental sovereign backups directly to in-region MinIO/S3, and Prometheus metrics (`:9180` & `:5090`).
+* **Data Sovereignty Enforcement**: Physically air-gapped per-region clusters (zero cross-border gossip or Raft), region-pinned `NetworkTopologyStrategy` keyspaces (`'${LOCAL_REGION}': 3`), region-bound KMS CMKs, and strictly in-region backups.
 
-### 12.1.4. Scheduler Coordinator & Raft Consensus Group (3-AZ Control Plane)
+### 12.1.4. Scheduler Coordinator & 3-AZ `etcd` Raft Control Plane
 
 ![12.1.4 Scheduler Coordinator & Raft Consensus (3-AZ Control Plane & Data Sovereignty)](assets/zonal_4_mini_shard_manager_raft.png)
 
 ![12.1.4b Symmetrical Multi-AZ Scheduler Coordinator Raft Groups Across All 3 Zones](assets/zonal_4b_scheduler_coordinator_symmetric_3az_groups.png)
 
-* **Multi-AZ Resilience**: Each **Zonal Coordinator** runs as a 3-node Raft consensus group spread 1 peer per Availability Zone (`Zone 1`, `Zone 2`, `Zone 3`) watching the regional `etcd` Config Store. If Zone 1 goes dark, the 2 surviving peers in Zones 2 and 3 maintain a `2/3` majority quorum with zero leader-election stall, bump the fencing token ($\tau \to \tau + 1$), commit updated assignments to `shard_leases` (Paxos LWT), and push xDS deltas to the Smart LB to rehome orphaned shards in `< 2.0s`.
-* **Symmetrical Multi-AZ Raft Groups**: While the first diagram zooms into a single 3-AZ Raft group led in Zone 1, the second diagram illustrates the full **symmetrical control-plane topology** across all three zones: the region partitions shard ownership across multiple independent 3-AZ Zonal Coordinator Raft groups (`Group A: Shards 0–320K`, `Group B: Shards 320K–640K`, `Group C: Shards 640K–960K`) whose Raft leaders are balanced evenly across Zones 1, 2, and 3, with followers in the remaining two zones. Consequently, losing any single Availability Zone affects only `1/3` of Raft leaders (re-elected in `< 500ms` by the `2/3` surviving quorum), while the other `2/3` of groups remain 100% untouched.
-* **Data Sovereignty Enforcement**: Zonal Coordinator Raft groups, the regional `etcd` Config Store, and the `shard_leases` registry are strictly regional—tenant shard topologies, lease metadata, and routing policies for EU tenants remain completely inside the EU control plane.
+* **Multi-AZ Resilience (`etcd` Raft + `scheduler_strong.shard_leases` + Envoy Delta-xDS)**: Rather than implementing a custom Raft state machine inside the Coordinator, each **Zonal Coordinator** group runs 3 replicas (1 per AZ) using the regional 3-AZ **`etcd` Raft cluster** (`2/3` majority, `minAvailable: 2` PDB) for `< 500ms` leader election + push Watches, persists authoritative shard ownership & fencing tokens ($\tau \to \tau + 1$) in ScyllaDB **`scheduler_strong.shard_leases`** (Per-Tablet Raft), and streams `< 50ms` incremental **Envoy Delta-xDS (`:18000`)** updates to the Smart LB.
+* **Data Sovereignty Enforcement**: Regional `etcd`, Zonal Coordinator replicas, Envoy Delta-xDS, and `scheduler_strong.shard_leases` are strictly isolated per region.
 
 ### 12.1.5. Unified Scheduler Nodes & In-Memory HTWs (Zonal Compute & Smart LB)
 
@@ -1798,6 +1783,18 @@ The Distributed Job Scheduler exposes a high-throughput, strongly-typed **gRPC**
   ]
 }
 ```
+
+#### `job_id` Generation: Regular Jobs (UUIDv7) vs. Recurring Child Jobs (UUIDv5)
+
+External clients **never** generate or supply `job_id`—they only supply `idempotency_key`. The backend owns `job_id` generation using two distinct UUID strategies depending on the job origin:
+
+| Dimension | Regular (One-Off) Job | Recurring Child Job (Cron / Interval) |
+| :--- | :--- | :--- |
+| **Caller & Endpoint** | External client → Public `/v1/jobs/batchSubmit` (`submit_public_batch`) | Internal `recurring-engine` → Cluster-internal `/internal/v1/jobs/batchSubmit` (`submit_batch`) |
+| **Who Generates `job_id`** | **Ingress Service** (server-minted). Any client-supplied `job_id` or `parent_job_id` is stripped unconditionally at the public boundary. | **`recurring-engine`** before calling internal ingress, paired with `parent_job_id = recurring_job_id`. |
+| **UUID Format** | **UUIDv7** (`job_<uuidv7>`) — millisecond-timestamp-ordered + random entropy. | **Deterministic UUIDv5** (`job_<uuidv5>`) hashed from `recurring_job_id + "#" + next_run_epoch_ms`. |
+| **Why This Format?** | Prevents shard-skew attacks, eliminates cross-tenant ID collisions, and preserves B-tree/SSTable time locality in ScyllaDB & ClickHouse. | Guarantees that if two `recurring-engine` pods (or the 30s stall reconciler) project the same cron occurrence concurrently, both compute the **exact same `job_id`**, ensuring zero duplicate child executions. |
+| **Retry Deduplication** | Edge Redis atomic Lua `SET NX` maps `(tenant_id, idempotency_key)` → the original server-minted UUIDv7 (`24h` TTL). | Deterministic `idempotency_key = recurring_job_id#T_next` + deterministic UUIDv5 converges on the exact same `job_id` even if Edge Redis was flushed or failed over. |
 
 **Multi-Zone (3-AZ) Service Implementation & Storage Access**:
 1. **Sovereign Geo-Routing & Zonal Admission (`Anycast DNS → External NLB → Local-AZ Envoy`)**: Anycast Geo-DNS pins clients to their sovereign region (`europe-west3` or `us-central1`); the regional External NLB distributes gRPC calls across healthy **Envoy API Gateway** DaemonSets in Zones 1, 2, and 3 (`< 500ms` automatic zone drain on failure). Envoy validates the tenant's `home_region` JWT claim before touching any cache or broker.
@@ -2213,10 +2210,14 @@ At $N = 200{,}000{,}000$ active tasks and $1.5\text{M writes/sec}$, a binary Min
 
 ---
 
-## 19. Summary & Architectural Validation
+## 19. Summary, Production Autoscaling & Reference Architecture Map
 
 This system design addresses every theoretical and practical failure domain of planet-scale distributed scheduling:
-* **Throughput Scalability**: Sharded LSM-tree storage with virtual salt hashing eliminates write hotspots, easily scaling beyond **1.5M writes/sec**.
-* **Scheduling Efficiency**: The 4-Tier Hierarchical Timing Wheel converts costly $O(\log N)$ min-heap operations into constant-time $\mathbf{O(1)}$ array lookups, enabling memory-efficient sub-millisecond dispatching.
-* **Resilience to Planned Maintenance**: The Scheduler Coordinator pattern guarantees seamless shard draining and migration during rolling OS/kernel upgrades with **zero duplicate executions**.
-* **Failure Defense**: Monotonic Fencing Tokens, distributed lease heartbeats, exponential backoff with full jitter, and the End-to-End Idempotency Barrier guarantee robust execution even across global network splits and worker crashes.
+* **Throughput Scalability**: Sharded LSM-tree storage (`ScyllaDB 2026.2` dual-keyspace 3-plane topology) + 2 isolated 3-AZ Kafka KRaft clusters (`kafka-realtime` + `kafka-bulk`) + 3 isolated 6-node Redis Clusters easily scale beyond **1.5M writes/sec**.
+* **Scheduling Efficiency**: The **Lean 2-Tier Hierarchical Timing Wheel** (`Wheel 0`: `10ms × 100 = 1s` + `Wheel 1`: `1s × 3,600 = 60m`) converts $O(\log N)$ min-heap operations into constant-time $\mathbf{O(1)}$ lookups while keeping long-horizon (`> 30m` to `30d`) jobs cheaply on ScyllaDB NVMe until pulled by each node's **Band 4 Frontier Loader**.
+* **Production Autoscaling & Disruption Protection**: Every regional deployment includes **10 Kubernetes `autoscaling/v2` HPAs** (plus **1 HPA** on `envoy-geo-lb`, with KEDA Kafka-lag scalers capping worker replicas at partition count `P`) and **10 `PodDisruptionBudget`s** (`minAvailable: 2` for 3-AZ quorum tiers, `minAvailable: 4` for 6-node Redis Clusters) — while keeping stateful/quorum tiers pinned to fixed replicas.
+* **Resilience & Sovereignty**: 2 Jurisdictions × 5 Regions × 3 AZs (`us-east1/central1/west1` + `europe-west1/east1`), `HTTP 451` cross-border fencing, `etcd` Raft + `scheduler_strong.shard_leases` + Envoy Delta-xDS (`:18000`), and atomic Redis Lua fencing guarantee zero duplicate executions across node drains, AZ outages, and regional disasters.
+
+### Companion Architecture & Implementation Guides
+* **Storage & Messaging Deep Dives**: [SCYLLADB_ARCHITECTURE.md](SCYLLADB_ARCHITECTURE.md) | [KAFKA_ARCHITECTURE.md](KAFKA_ARCHITECTURE.md) | [REDIS_ARCHITECTURE.md](REDIS_ARCHITECTURE.md) | [HPA_AUTOSCALING_GUIDE.md](HPA_AUTOSCALING_GUIDE.md)
+* **Microservice Design Specs**: [INGRESS_BATCH_SUBMIT_DESIGN.md](INGRESS_BATCH_SUBMIT_DESIGN.md) | [SCHEDULER_COORDINATOR_DESIGN.md](SCHEDULER_COORDINATOR_DESIGN.md) | [SCHEDULER_NODE_DESIGN.md](SCHEDULER_NODE_DESIGN.md) | [KAFKA_DISPATCH_CONSUMER_DESIGN.md](KAFKA_DISPATCH_CONSUMER_DESIGN.md) | [RECURRING_CRON_ENGINE_DESIGN.md](RECURRING_CRON_ENGINE_DESIGN.md) | [JOB_CANCELLATION_PROTOCOL_DESIGN.md](JOB_CANCELLATION_PROTOCOL_DESIGN.md) | [CONTROL_PLANE_DASHBOARD_DESIGN.md](CONTROL_PLANE_DASHBOARD_DESIGN.md) | [OBSERVABILITY_SLOS_RUNBOOKS_DESIGN.md](OBSERVABILITY_SLOS_RUNBOOKS_DESIGN.md)

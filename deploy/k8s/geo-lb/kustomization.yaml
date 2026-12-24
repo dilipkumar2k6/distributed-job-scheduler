@@ -3,3 +3,4 @@ kind: Kustomization
 resources:
   - envoy-geo-lb.yaml
   - hpa.yaml
+  - pdb.yaml

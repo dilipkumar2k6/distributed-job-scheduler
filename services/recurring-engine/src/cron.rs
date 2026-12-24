@@ -1,3 +1,6 @@
+//! Schedule expression parser, occurrence projector, misfire/overlap policies, and deterministic
+//! UUIDv5 child job ID generator for the Recurring Engine.
+
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -7,8 +10,11 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OverlapPolicy {
+    /// Drop the new tick if the previous child job is still running.
     Skip,
+    /// Allow the new tick to be scheduled concurrently alongside the active child.
     Queue,
+    /// Cancel the still-running child via 4-phase cancellation before projecting the new tick.
     Replace,
 }
 
@@ -22,8 +28,11 @@ impl Default for OverlapPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum MisfirePolicy {
+    /// Discard all missed ticks and jump straight to the next future tick after `now_ms`.
     SkipMissed,
+    /// Coalesce any number of missed ticks into a single immediate catch-up execution at `now_ms`.
     FireOne,
+    /// Replay missed ticks in chronological order, capped by `max_catchup` to prevent thundering herds.
     CatchUpAll { max_catchup: usize },
 }
 
@@ -48,6 +57,7 @@ pub enum ScheduleSpec {
 }
 
 impl ScheduleSpec {
+    /// Parses either a fixed-interval syntax (`every:<N><s|m|h>`) or a standard 5-field UTC cron string.
     pub fn parse(expr: &str) -> Result<Self> {
         let trimmed = expr.trim();
         if let Some(rest) = trimmed.strip_prefix("every:") {
@@ -102,9 +112,9 @@ impl ScheduleSpec {
                 months,
                 dows,
             } => {
-                // Advance to the start of the next whole minute
+                // Advance to the start of the next whole minute so `next_after` is strictly > `after_epoch_ms`.
                 let start_sec = (after_epoch_ms.div_euclid(60_000) + 1) * 60;
-                // Search up to 366 days ahead
+                // Bound search to 366 days (a full leap year) to prevent infinite loops on impossible dates (e.g., Feb 30).
                 for m_offset in 0..(366 * 24 * 60) {
                     let ts = start_sec + m_offset * 60;
                     let dt = DateTime::<Utc>::from_timestamp(ts, 0)?;
@@ -137,7 +147,8 @@ impl ScheduleSpec {
             return vec![first_next];
         }
 
-        // We have missed at least one occurrence (`first_next < now_ms`)
+        // We have missed at least one occurrence (`first_next < now_ms`); cap scan at 1,000 ticks
+        // to bound memory and CPU time even after prolonged outages or long pauses.
         let mut missed = vec![first_next];
         let mut cursor = first_next;
         while let Some(n) = self.next_after(cursor) {
@@ -165,6 +176,7 @@ impl ScheduleSpec {
     }
 }
 
+// Parses a single cron field supporting `*`, `*/step`, `a-b` ranges, and comma-separated lists.
 fn parse_field(field: &str, min: u32, max: u32) -> Result<Vec<u32>> {
     let mut vals = Vec::new();
     for part in field.split(',') {
@@ -197,6 +209,8 @@ fn parse_field(field: &str, min: u32, max: u32) -> Result<Vec<u32>> {
 /// Deterministic UUIDv5 child job ID (`schedule_id + target_epoch_ms`) guaranteeing
 /// exact-once idempotent projection even when duplicate baton passes arrive.
 pub fn deterministic_child_job_id(schedule_id: &str, target_epoch_ms: i64) -> String {
+    // Using UUIDv5 over `schedule_id:target_epoch_ms` ensures that duplicate batons or reconciliation
+    // sweeps always derive the exact same child job ID and collapse in Ingress edge idempotency.
     let name = format!("{schedule_id}:{target_epoch_ms}");
     let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes());
     format!("job_rec_{id}")

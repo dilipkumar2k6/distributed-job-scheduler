@@ -1,0 +1,11 @@
+# Purpose: Preserve 6-node 3-AZ Redis Cluster primary quorum during voluntary node drains.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: envoy-rls-redis-pdb
+  namespace: scheduler
+spec:
+  minAvailable: 4
+  selector:
+    matchLabels:
+      app: envoy-rls-redis

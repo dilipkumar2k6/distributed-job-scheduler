@@ -1,3 +1,11 @@
+//! ScyllaDB 2026.2 storage layer and in-memory test double for scheduled jobs,
+//! shard ownership leases, and dispatch progress watermarks.
+//!
+//! Splits data across two keyspaces:
+//! - `scheduler` (leaderless Tablets + `LOCAL_QUORUM` + TWCS) for high-throughput job rows.
+//! - `scheduler_strong` (Per-Tablet Raft, `consistency = 'global'`) for linearizable
+//!   shard leases and monotonic progress checkpoints without Paxos LWT overhead.
+
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
@@ -8,10 +16,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-/// Canonical CQL DDL for the Planet-Scale Distributed Job Scheduler (ScyllaDB 3-AZ regional cluster).
+/// Canonical CQL DDL for the Planet-Scale Distributed Job Scheduler (ScyllaDB 2026.2 3-AZ regional cluster):
+/// - `scheduler` keyspace: Leaderless Standard Data Plane (Tablets + `LOCAL_QUORUM` + TWCS + CDC-compatible)
+/// - `scheduler_strong` keyspace: Leader-Based Per-Tablet Raft Strongly Consistent Tables (`consistency = 'global'`)
 pub const SCHEMA_CQL: &[&str] = &[
     r#"CREATE KEYSPACE IF NOT EXISTS scheduler
-       WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"#,
+       WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3}
+       AND tablets = {'enabled': true}
+       AND durable_writes = true"#,
+    r#"CREATE KEYSPACE IF NOT EXISTS scheduler_strong
+       WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3}
+       AND tablets = {'enabled': true}
+       AND consistency = 'global'
+       AND durable_writes = true"#,
     r#"CREATE TABLE IF NOT EXISTS scheduler.scheduled_jobs (
         tenant_id text,
         time_bucket int,
@@ -25,7 +42,8 @@ pub const SCHEMA_CQL: &[&str] = &[
         is_recurring boolean,
         payload_json text,
         PRIMARY KEY ((tenant_id, time_bucket, virtual_shard_id), scheduled_time, job_id)
-    ) WITH CLUSTERING ORDER BY (scheduled_time ASC, job_id ASC)"#,
+    ) WITH CLUSTERING ORDER BY (scheduled_time ASC, job_id ASC)
+      AND compaction = {'class': 'TimeWindowCompactionStrategy', 'compaction_window_unit': 'HOURS', 'compaction_window_size': '1'}"#,
     r#"CREATE TABLE IF NOT EXISTS scheduler.job_lookup (
         tenant_id text,
         job_id text,
@@ -35,7 +53,7 @@ pub const SCHEMA_CQL: &[&str] = &[
         job_status text,
         PRIMARY KEY ((tenant_id, job_id))
     )"#,
-    r#"CREATE TABLE IF NOT EXISTS scheduler.shard_leases (
+    r#"CREATE TABLE IF NOT EXISTS scheduler_strong.shard_leases (
         virtual_shard_id int PRIMARY KEY,
         coordinator_group text,
         owner_node_id text,
@@ -44,7 +62,7 @@ pub const SCHEMA_CQL: &[&str] = &[
         lease_state text,
         updated_at bigint
     )"#,
-    r#"CREATE TABLE IF NOT EXISTS scheduler.shard_progress (
+    r#"CREATE TABLE IF NOT EXISTS scheduler_strong.shard_progress (
         tenant_id text,
         virtual_shard_id int,
         last_dispatched_epoch_ms bigint,
@@ -60,11 +78,14 @@ pub const SCHEMA_CQL: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum IngestMode {
+    /// Band 3 near-term job actively pushed to a scheduler node's in-memory timing wheel.
     ActivePush,
+    /// Future job loaded lazily from ScyllaDB by the periodic frontier scanner.
     ColdScan,
 }
 
 impl IngestMode {
+    /// Returns the uppercase CQL column value (`ACTIVE_PUSH` or `COLD_SCAN`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ActivePush => "ACTIVE_PUSH",
@@ -72,6 +93,7 @@ impl IngestMode {
         }
     }
 
+    /// Parses a stored CQL `ingest_mode` string, defaulting unknown values to `ColdScan`.
     pub fn from_str_lossy(s: &str) -> Self {
         match s {
             "ACTIVE_PUSH" => Self::ActivePush,
@@ -133,6 +155,7 @@ pub struct FrontierCursor {
     pub last_job_id: String,
 }
 
+/// A single bounded page of scheduled jobs returned by [`ShardStore::scan_frontier_page`].
 #[derive(Debug, Clone)]
 pub struct FrontierPage {
     pub rows: Vec<ScheduledJobRow>,
@@ -143,10 +166,13 @@ pub struct FrontierPage {
 /// Implemented by both `ScyllaShardStore` (production CQL + Paxos LWT) and `InMemoryShardStore` (tests).
 #[async_trait]
 pub trait ShardStore: Send + Sync {
+    /// Persists a scheduled job row into `scheduled_jobs` and its point-lookup index `job_lookup`.
     async fn upsert_scheduled_job(&self, row: ScheduledJobRow) -> Result<()>;
 
+    /// Marks an existing job `CANCELLED` in both `scheduled_jobs` and `job_lookup`.
     async fn mark_job_cancelled(&self, tenant_id: &str, job_id: &str) -> Result<()>;
 
+    /// Scans a bounded page of jobs in `[start_ms, end_ms)` ordered by `(scheduled_time, job_id)`.
     #[allow(clippy::too_many_arguments)]
     async fn scan_frontier_page(
         &self,
@@ -165,18 +191,37 @@ pub trait ShardStore: Send + Sync {
     /// Paxos LWT: acquires/updates shard lease iff no row exists OR `existing.fencing_token < lease.fencing_token`.
     async fn acquire_shard_lease_lwt(&self, lease: ShardLeaseRecord) -> Result<bool>;
 
+    /// Fetches the current authoritative lease record for `virtual_shard_id`.
     async fn get_shard_lease(&self, virtual_shard_id: u32) -> Result<Option<ShardLeaseRecord>>;
 
+    /// Lists all shard leases, optionally filtered by `coordinator_group`.
     async fn list_shard_leases(&self, group_id: Option<&str>) -> Result<Vec<ShardLeaseRecord>>;
 
+    /// Fetches the last durable dispatch watermark for `(tenant_id, virtual_shard_id)`.
     async fn get_shard_progress(
         &self,
         tenant_id: &str,
         virtual_shard_id: u32,
     ) -> Result<Option<ShardProgressRecord>>;
 
-    /// Paxos LWT: updates watermark iff no row exists OR `existing.lease_fencing_token <= rec.lease_fencing_token`.
+    /// Durable watermark checkpoint in `scheduler_strong.shard_progress` (Per-Tablet Raft).
     async fn checkpoint_watermark_lwt(&self, rec: ShardProgressRecord) -> Result<bool>;
+
+    /// Persists a recurring schedule definition JSON blob into `scheduler_strong.recurring_job_definitions`
+    /// so `recurring-engine` survives pod restarts with zero lost schedules.
+    async fn upsert_recurring_definition(&self, row: RecurringDefinitionRow) -> Result<()>;
+
+    /// Lists all persisted recurring schedule definitions for startup hydration.
+    async fn list_recurring_definitions(&self) -> Result<Vec<RecurringDefinitionRow>>;
+}
+
+/// Durable row stored in `scheduler_strong.recurring_job_definitions` (Per-Tablet Raft).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecurringDefinitionRow {
+    pub schedule_id: String,
+    pub tenant_id: String,
+    pub payload_json: String,
+    pub updated_at_ms: i64,
 }
 
 /// Production ScyllaDB client executing real CQL queries and Paxos LWTs (`LOCAL_SERIAL`).
@@ -185,6 +230,7 @@ pub struct ScyllaShardStore {
 }
 
 impl ScyllaShardStore {
+    /// Connects a ScyllaDB session to the given regional contact points.
     pub async fn connect(contact_points: &[String]) -> Result<Self> {
         let mut builder = SessionBuilder::new();
         for cp in contact_points {
@@ -194,6 +240,7 @@ impl ScyllaShardStore {
         Ok(Self { session })
     }
 
+    /// Idempotently creates both keyspaces and all canonical scheduler tables from [`SCHEMA_CQL`].
     pub async fn ensure_schema(&self) -> Result<()> {
         for stmt in SCHEMA_CQL {
             self.session.query_unpaged(*stmt, &[]).await?;
@@ -228,6 +275,8 @@ impl ShardStore for ScyllaShardStore {
             )
             .await?;
 
+        // Dual-write into `job_lookup` so cancellation and status APIs can resolve
+        // `(time_bucket, virtual_shard_id, scheduled_time)` in O(1) without scanning buckets.
         self.session
             .query_unpaged(
                 "INSERT INTO scheduler.job_lookup \
@@ -288,9 +337,12 @@ impl ShardStore for ScyllaShardStore {
         limit: usize,
         cursor: Option<FrontierCursor>,
     ) -> Result<FrontierPage> {
+        // Fetch `limit + 1` rows as a zero-overhead lookahead to detect whether another page exists.
         let query_limit = (limit.max(1) + 1) as i32;
         let res = match &cursor {
             Some(c) => {
+                // Tuple comparison `(scheduled_time, job_id) > (?, ?)` ensures lossless pagination
+                // even when thousands of jobs share the exact same `scheduled_time` millisecond.
                 self.session
                     .query_unpaged(
                         "SELECT scheduled_time, job_id, idempotency_key, priority_tier, \
@@ -371,7 +423,7 @@ impl ShardStore for ScyllaShardStore {
         let res = self
             .session
             .query_unpaged(
-                "SELECT tenant_id FROM scheduler.shard_progress WHERE virtual_shard_id = ? ALLOW FILTERING",
+                "SELECT tenant_id FROM scheduler_strong.shard_progress WHERE virtual_shard_id = ? ALLOW FILTERING",
                 (virtual_shard_id as i32,),
             )
             .await?;
@@ -383,54 +435,33 @@ impl ShardStore for ScyllaShardStore {
     }
 
     async fn acquire_shard_lease_lwt(&self, lease: ShardLeaseRecord) -> Result<bool> {
-        // Attempt INSERT IF NOT EXISTS first (initial shard claim)
-        let insert_res = self
-            .session
-            .query_unpaged(
-                "INSERT INTO scheduler.shard_leases \
-                 (virtual_shard_id, coordinator_group, owner_node_id, owner_az, \
-                  fencing_token, lease_state, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?) IF NOT EXISTS",
-                (
-                    lease.virtual_shard_id as i32,
-                    &lease.coordinator_group,
-                    &lease.owner_node_id,
-                    &lease.owner_az,
-                    lease.fencing_token as i64,
-                    &lease.lease_state,
-                    lease.updated_at_ms,
-                ),
-            )
-            .await?;
-
-        if let Some(applied) = first_col_bool(&insert_res) {
-            if applied {
-                return Ok(true);
+        // ScyllaDB 2026.2 Strongly Consistent Table (`scheduler_strong.shard_leases`, Per-Tablet Raft):
+        // Reads and writes are linearizable through the tablet's Raft leader (no Paxos IF clause).
+        if let Some(existing) = self.get_shard_lease(lease.virtual_shard_id).await? {
+            if lease.fencing_token <= existing.fencing_token {
+                return Ok(false);
             }
         }
 
-        // Row exists: apply monotonic Paxos LWT (`IF fencing_token < new_token`)
-        let upd_res = self
-            .session
+        self.session
             .query_unpaged(
-                "UPDATE scheduler.shard_leases \
-                 SET coordinator_group = ?, owner_node_id = ?, owner_az = ?, \
-                     fencing_token = ?, lease_state = ?, updated_at = ? \
-                 WHERE virtual_shard_id = ? IF fencing_token < ?",
+                "INSERT INTO scheduler_strong.shard_leases \
+                 (virtual_shard_id, coordinator_group, owner_node_id, owner_az, \
+                  fencing_token, lease_state, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
+                    lease.virtual_shard_id as i32,
                     &lease.coordinator_group,
                     &lease.owner_node_id,
                     &lease.owner_az,
                     lease.fencing_token as i64,
                     &lease.lease_state,
                     lease.updated_at_ms,
-                    lease.virtual_shard_id as i32,
-                    lease.fencing_token as i64,
                 ),
             )
             .await?;
 
-        Ok(first_col_bool(&upd_res).unwrap_or(false))
+        Ok(true)
     }
 
     async fn get_shard_lease(&self, virtual_shard_id: u32) -> Result<Option<ShardLeaseRecord>> {
@@ -439,7 +470,7 @@ impl ShardStore for ScyllaShardStore {
             .query_unpaged(
                 "SELECT virtual_shard_id, coordinator_group, owner_node_id, owner_az, \
                         fencing_token, lease_state, updated_at \
-                 FROM scheduler.shard_leases WHERE virtual_shard_id = ?",
+                 FROM scheduler_strong.shard_leases WHERE virtual_shard_id = ?",
                 (virtual_shard_id as i32,),
             )
             .await?;
@@ -467,7 +498,7 @@ impl ShardStore for ScyllaShardStore {
             .query_unpaged(
                 "SELECT virtual_shard_id, coordinator_group, owner_node_id, owner_az, \
                         fencing_token, lease_state, updated_at \
-                 FROM scheduler.shard_leases",
+                 FROM scheduler_strong.shard_leases",
                 &[],
             )
             .await?;
@@ -500,7 +531,7 @@ impl ShardStore for ScyllaShardStore {
             .query_unpaged(
                 "SELECT last_dispatched_epoch_ms, last_dispatched_job_id, \
                         lease_fencing_token, updated_at \
-                 FROM scheduler.shard_progress \
+                 FROM scheduler_strong.shard_progress \
                  WHERE tenant_id = ? AND virtual_shard_id = ?",
                 (tenant_id, virtual_shard_id as i32),
             )
@@ -523,59 +554,75 @@ impl ShardStore for ScyllaShardStore {
     }
 
     async fn checkpoint_watermark_lwt(&self, rec: ShardProgressRecord) -> Result<bool> {
-        let insert_res = self
-            .session
-            .query_unpaged(
-                "INSERT INTO scheduler.shard_progress \
-                 (tenant_id, virtual_shard_id, last_dispatched_epoch_ms, \
-                  last_dispatched_job_id, lease_fencing_token, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?) IF NOT EXISTS",
-                (
-                    &rec.tenant_id,
-                    rec.virtual_shard_id as i32,
-                    rec.last_dispatched_epoch_ms,
-                    &rec.last_dispatched_job_id,
-                    rec.lease_fencing_token as i64,
-                    rec.updated_at_ms,
-                ),
-            )
-            .await?;
-
-        if let Some(applied) = first_col_bool(&insert_res) {
-            if applied {
-                return Ok(true);
+        // ScyllaDB 2026.2 Strongly Consistent Table (`scheduler_strong.shard_progress`, Per-Tablet Raft):
+        // Linearizable read + monotonic fencing check + Raft-leader commit.
+        if let Some(existing) = self
+            .get_shard_progress(&rec.tenant_id, rec.virtual_shard_id)
+            .await?
+        {
+            if rec.lease_fencing_token < existing.lease_fencing_token {
+                return Ok(false);
             }
         }
 
-        let upd_res = self
-            .session
+        self.session
             .query_unpaged(
-                "UPDATE scheduler.shard_progress \
-                 SET last_dispatched_epoch_ms = ?, last_dispatched_job_id = ?, \
-                     lease_fencing_token = ?, updated_at = ? \
-                 WHERE tenant_id = ? AND virtual_shard_id = ? \
-                 IF lease_fencing_token <= ?",
+                "INSERT INTO scheduler_strong.shard_progress \
+                 (tenant_id, virtual_shard_id, last_dispatched_epoch_ms, \
+                  last_dispatched_job_id, lease_fencing_token, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
                 (
+                    &rec.tenant_id,
+                    rec.virtual_shard_id as i32,
                     rec.last_dispatched_epoch_ms,
                     &rec.last_dispatched_job_id,
                     rec.lease_fencing_token as i64,
                     rec.updated_at_ms,
-                    &rec.tenant_id,
-                    rec.virtual_shard_id as i32,
-                    rec.lease_fencing_token as i64,
                 ),
             )
             .await?;
 
-        Ok(first_col_bool(&upd_res).unwrap_or(false))
+        Ok(true)
     }
-}
 
-fn first_col_bool(res: &scylla::QueryResult) -> Option<bool> {
-    let rows = res.rows.as_ref()?;
-    let first = rows.first()?;
-    let col = first.columns.first()?.as_ref()?;
-    col.as_boolean()
+    async fn upsert_recurring_definition(&self, row: RecurringDefinitionRow) -> Result<()> {
+        self.session
+            .query_unpaged(
+                "INSERT INTO scheduler_strong.recurring_job_definitions \
+                 (tenant_id, recurring_job_id, schedule_expr, updated_at) \
+                 VALUES (?, ?, ?, ?)",
+                (
+                    &row.tenant_id,
+                    &row.schedule_id,
+                    &row.payload_json,
+                    row.updated_at_ms,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn list_recurring_definitions(&self) -> Result<Vec<RecurringDefinitionRow>> {
+        let res = self
+            .session
+            .query_unpaged(
+                "SELECT tenant_id, recurring_job_id, schedule_expr, updated_at \
+                 FROM scheduler_strong.recurring_job_definitions",
+                &[],
+            )
+            .await?;
+        let mut out = Vec::new();
+        for r in res.rows_typed::<(String, String, String, i64)>()? {
+            let (tenant_id, schedule_id, payload_json, updated_at_ms) = r?;
+            out.push(RecurringDefinitionRow {
+                schedule_id,
+                tenant_id,
+                payload_json,
+                updated_at_ms,
+            });
+        }
+        Ok(out)
+    }
 }
 
 type PartitionKey = (String, i32, u32);
@@ -587,6 +634,7 @@ struct InMemoryScyllaState {
     lookup: HashMap<(String, String), (PartitionKey, ClusterKey)>,
     leases: HashMap<u32, ShardLeaseRecord>,
     progress: HashMap<(String, u32), ShardProgressRecord>,
+    recurring: HashMap<String, RecurringDefinitionRow>,
 }
 
 /// Deterministic in-memory `ShardStore` enforcing exact ScyllaDB clustering order & Paxos LWT semantics.
@@ -596,10 +644,12 @@ pub struct InMemoryShardStore {
 }
 
 impl InMemoryShardStore {
+    /// Creates an empty in-memory shard store for tests.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Returns total scheduled job rows stored across all partitions (test helper).
     pub fn job_count(&self) -> usize {
         self.state
             .read()
@@ -779,6 +829,18 @@ impl ShardStore for InMemoryShardStore {
                 Ok(true)
             }
         }
+    }
+
+    async fn upsert_recurring_definition(&self, row: RecurringDefinitionRow) -> Result<()> {
+        self.state
+            .write()
+            .recurring
+            .insert(row.schedule_id.clone(), row);
+        Ok(())
+    }
+
+    async fn list_recurring_definitions(&self) -> Result<Vec<RecurringDefinitionRow>> {
+        Ok(self.state.read().recurring.values().cloned().collect())
     }
 }
 

@@ -1,0 +1,34 @@
+# Purpose: Regional ScyllaDB Management Plane configuration for ScyllaDB Manager and Scylla Manager Agent
+# (sovereign in-region MinIO/S3 backups, throttled 3-AZ anti-entropy repairs, and Prometheus metrics on :5090).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: scylla-manager-config
+  namespace: scheduler
+data:
+  scylla-manager.yaml: |
+    http: :5080
+    prometheus: :5090
+    database:
+      hosts:
+        - scylla-0.scylla-headless
+        - scylla-1.scylla-headless
+        - scylla-2.scylla-headless
+      replication_factor: 3
+      local_dc: ""
+    repair:
+      poll_interval: 200ms
+      long_polling_timeout_seconds: 10
+    backup:
+      disk_space_free_min_percent: 10
+    healthcheck:
+      timeout: 2s
+  scylla-manager-agent.yaml: |
+    https: :10001
+    scylla:
+      api_address: 127.0.0.1:10000
+    s3:
+      endpoint: http://minio:9000
+      provider: Minio
+      access_key_id: scheduler
+      secret_access_key: CHANGE_ME_IN_PROD_SECRET_MANAGER
