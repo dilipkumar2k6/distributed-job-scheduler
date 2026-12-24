@@ -10,26 +10,27 @@ use common_types::{
 use control_plane::service::ControlPlaneService;
 use control_plane::slo::AlertSeverity;
 use control_plane::store::{ControlPlaneStore, DlqEntry};
-use ingress_service::claim_check::{ClaimCheckStore, InMemoryClaimCheckStore};
+use ingress_service::in_memory_test_claim_check_store::InMemoryTestClaimCheckStore;
+use ingress_service::payload_offload_store::ClaimCheckStore;
 use ingress_service::ingress::{
-    HorizonBand, IngressService, LocalNodeRouter, SubmitJobItem, TenantQuotaPolicy,
+    HorizonBand, InMemoryTestSchedulerNodeRouter, IngressService, SubmitJobItem, TenantQuotaPolicy,
 };
-use kafka_kit::producer::InMemoryProducer;
+use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
 use recurring_engine::cron::{MisfirePolicy, OverlapPolicy};
 use recurring_engine::engine::{
     RecurringBaton, RecurringEngine, RecurringSchedule, ScheduleStatus,
 };
-use redis_kit::{
-    FinalizeOutcome, InMemoryLeaseStore, LeaseStore, PreflightOutcome, RecoveryPrefilterStatus,
-};
+use redis_kit::in_memory_test_lease_store::InMemoryTestLeaseStore;
+use redis_kit::{FinalizeOutcome, LeaseStore, PreflightOutcome, RecoveryPrefilterStatus};
 use scheduler_coordinator::coordinator::{
     CoordinatorConfig, HeartbeatRequest, RegisterNodeRequest, SchedulerCoordinator,
 };
-use scheduler_coordinator::election::InMemoryLeaderElector;
+use scheduler_coordinator::in_memory_test_leader_elector::InMemoryTestLeaderElector;
 use scheduler_coordinator::xds_server::XdsControlPlane;
 use scheduler_node::node::SchedulerNode;
 use scheduler_node::shard_table::ShardState;
-use scylla_kit::{InMemoryShardStore, IngestMode, ShardStore};
+use scylla_kit::in_memory_test_shard_store::InMemoryTestShardStore;
+use scylla_kit::{IngestMode, ShardStore};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,10 +52,10 @@ fn mk_target() -> ExecutionTarget {
 // Holds all wired services and in-memory infrastructure stores for a single isolated E2E test.
 struct FullStackHarness {
     now_ms: i64,
-    store: Arc<InMemoryShardStore>,
-    redis: Arc<InMemoryLeaseStore>,
-    kafka: Arc<InMemoryProducer>,
-    claim_check: Arc<InMemoryClaimCheckStore>,
+    store: Arc<InMemoryTestShardStore>,
+    redis: Arc<InMemoryTestLeaseStore>,
+    kafka: Arc<InMemoryTestDispatchProducer>,
+    claim_check: Arc<InMemoryTestClaimCheckStore>,
     coord: Arc<SchedulerCoordinator>,
     node_a: Arc<SchedulerNode>,
     node_b: Arc<SchedulerNode>,
@@ -67,11 +68,11 @@ struct FullStackHarness {
 // Ingress (with Phase 1 cancel hook), Recurring Engine, and Control Plane sharing in-memory stores.
 async fn boot_full_stack(total_shards: u32) -> FullStackHarness {
     let now_ms = 1_700_000_000_000_i64;
-    let elector = Arc::new(InMemoryLeaderElector::new());
-    let store = Arc::new(InMemoryShardStore::new());
-    let redis = Arc::new(InMemoryLeaseStore::new());
-    let kafka = Arc::new(InMemoryProducer::new());
-    let claim_check = Arc::new(InMemoryClaimCheckStore::new());
+    let elector = Arc::new(InMemoryTestLeaderElector::new());
+    let store = Arc::new(InMemoryTestShardStore::new());
+    let redis = Arc::new(InMemoryTestLeaseStore::new());
+    let kafka = Arc::new(InMemoryTestDispatchProducer::new());
+    let claim_check = Arc::new(InMemoryTestClaimCheckStore::new());
     let xds = XdsControlPlane::new();
 
     let coord = Arc::new(SchedulerCoordinator::new(
@@ -145,7 +146,7 @@ async fn boot_full_stack(total_shards: u32) -> FullStackHarness {
         }
     }
 
-    let router = Arc::new(LocalNodeRouter::new());
+    let router = Arc::new(InMemoryTestSchedulerNodeRouter::with_xds(xds.clone()));
     router.register(node_a.clone());
     router.register(node_b.clone());
 
@@ -160,8 +161,8 @@ async fn boot_full_stack(total_shards: u32) -> FullStackHarness {
             xds.clone(),
             router,
         )
-        .with_cancel_hook(Arc::new(move |job_id| {
-            redis_for_cancel.mark_cancelled(job_id);
+        .with_cancel_hook(Arc::new(move |tenant_id, job_id| {
+            redis_for_cancel.mark_cancelled(tenant_id, job_id);
         })),
     );
 
@@ -830,16 +831,16 @@ async fn uc8_data_sovereignty_enforces_hard_us_eu_boundaries() {
 
     // 1. Verify every US region accepts US jobs and hard-rejects EU jobs with zero DB/Kafka writes
     for us_region in all_us {
-        let store = Arc::new(InMemoryShardStore::new());
-        let kafka = Arc::new(InMemoryProducer::new());
+        let store = Arc::new(InMemoryTestShardStore::new());
+        let kafka = Arc::new(InMemoryTestDispatchProducer::new());
         let ingress = IngressService::new(
             4,
             store.clone(),
-            Arc::new(InMemoryLeaseStore::new()),
+            Arc::new(InMemoryTestLeaseStore::new()),
             kafka.clone(),
-            Arc::new(InMemoryClaimCheckStore::new()),
+            Arc::new(InMemoryTestClaimCheckStore::new()),
             XdsControlPlane::new(),
-            Arc::new(LocalNodeRouter::new()),
+            Arc::new(InMemoryTestSchedulerNodeRouter::new()),
         )
         .with_local_region(us_region);
 
@@ -894,16 +895,16 @@ async fn uc8_data_sovereignty_enforces_hard_us_eu_boundaries() {
 
     // 2. Verify every EU region accepts EU jobs and hard-rejects US jobs with zero DB/Kafka writes
     for eu_region in all_eu {
-        let store = Arc::new(InMemoryShardStore::new());
-        let kafka = Arc::new(InMemoryProducer::new());
+        let store = Arc::new(InMemoryTestShardStore::new());
+        let kafka = Arc::new(InMemoryTestDispatchProducer::new());
         let ingress = IngressService::new(
             4,
             store.clone(),
-            Arc::new(InMemoryLeaseStore::new()),
+            Arc::new(InMemoryTestLeaseStore::new()),
             kafka.clone(),
-            Arc::new(InMemoryClaimCheckStore::new()),
+            Arc::new(InMemoryTestClaimCheckStore::new()),
             XdsControlPlane::new(),
-            Arc::new(LocalNodeRouter::new()),
+            Arc::new(InMemoryTestSchedulerNodeRouter::new()),
         )
         .with_local_region(eu_region);
 
@@ -1081,9 +1082,9 @@ async fn uc9_recurring_overlap_skip_replace_and_self_healing_reconciliation() {
 /// UC10: Noisy-Neighbor WFQ Fair-Share Shaping (Section 13.2) & Deadline Expiration.
 #[tokio::test]
 async fn uc10_wfq_noisy_neighbor_fairness_and_deadline_expiration() {
-    let store = Arc::new(InMemoryShardStore::new());
-    let redis = Arc::new(InMemoryLeaseStore::new());
-    let kafka = Arc::new(InMemoryProducer::new());
+    let store = Arc::new(InMemoryTestShardStore::new());
+    let redis = Arc::new(InMemoryTestLeaseStore::new());
+    let kafka = Arc::new(InMemoryTestDispatchProducer::new());
 
     // Cap each tenant to 3 dispatches per tick (WFQ shaper)
     let node = SchedulerNode::new(

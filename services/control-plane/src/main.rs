@@ -18,18 +18,24 @@ use common_types::{
 };
 use control_plane::service::ControlPlaneService;
 use control_plane::store::{ControlPlaneStore, DlqEntry};
-use ingress_service::claim_check::{ClaimCheckStore, InMemoryClaimCheckStore, S3ClaimCheckStore};
-use ingress_service::ingress::{IngressService, LocalNodeRouter, SubmitJobItem};
+use ingress_service::in_memory_test_claim_check_store::InMemoryTestClaimCheckStore;
+use ingress_service::in_memory_test_scheduler_node_router::InMemoryTestSchedulerNodeRouter;
+use ingress_service::ingress_models::SubmitJobItem;
+use ingress_service::ingress_service::IngressService;
+use ingress_service::payload_offload_store::{ClaimCheckStore, S3ClaimCheckStore};
+use ingress_service::scheduler_node_router::{HttpSchedulerNodeRouter, SchedulerNodeRouter};
 use kafka_kit::build_consumer_config;
-use kafka_kit::producer::{DispatchProducer, InMemoryProducer, KafkaDispatchProducer};
+use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
+use kafka_kit::producer::{DispatchProducer, KafkaDispatchProducer};
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::Message;
 use recurring_engine::engine::{RecurringEngine, RecurringSchedule};
-use redis_kit::{
-    EdgeStore, InMemoryEdgeStore, InMemoryLeaseStore, LeaseStore, RedisEdgeStore, RedisLeaseStore,
-};
+use redis_kit::in_memory_test_edge_store::InMemoryTestEdgeStore;
+use redis_kit::in_memory_test_lease_store::InMemoryTestLeaseStore;
+use redis_kit::{EdgeStore, LeaseStore, RedisEdgeStore, RedisLeaseStore};
 use scheduler_coordinator::xds_server::XdsControlPlane;
-use scylla_kit::{InMemoryShardStore, ScyllaShardStore, ShardStore};
+use scylla_kit::in_memory_test_shard_store::InMemoryTestShardStore;
+use scylla_kit::{ScyllaShardStore, ShardStore};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use telemetry_kit::{init_tracing, serve_metrics, WorkerMetrics};
@@ -126,7 +132,6 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       <form id="submitForm">
         <div class="grid">
           <label>Tenant ID <input id="f-tenant" value="payments" required></label>
-          <label>Job ID (optional) <input id="f-jobid" placeholder="auto UUIDv7 if blank"></label>
           <label>Idempotency Key <input id="f-idem" value="idem-ui-001" required></label>
           <label>Priority Tier
             <select id="f-tier">
@@ -236,11 +241,9 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     document.getElementById('submitForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const delaySec = Number(document.getElementById('f-delay').value || 0);
-      const jobIdVal = document.getElementById('f-jobid').value.trim();
       const payloadStr = document.getElementById('f-payload').value;
       const bytes = Array.from(new TextEncoder().encode(payloadStr));
       const body = [{
-        job_id: jobIdVal || null,
         tenant_id: document.getElementById('f-tenant').value.trim(),
         idempotency_key: document.getElementById('f-idem').value.trim(),
         requested_tier: document.getElementById('f-tier').value,
@@ -418,6 +421,8 @@ struct Args {
     s3_endpoint: String,
     #[arg(long, env = "S3_BUCKET", default_value = "scheduler-claim-check")]
     s3_bucket: String,
+    #[arg(long, env = "SCHEDULER_NODE_PORT", default_value_t = 50051)]
+    scheduler_node_port: u16,
     #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:8090")]
     listen_addr: SocketAddr,
     #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9097")]
@@ -431,7 +436,7 @@ async fn main() -> Result<()> {
 
     // Wire production infrastructure clients when configured; fall back to in-memory stores for local runs.
     let store: Arc<dyn ShardStore> = if args.scylla_contact_points.trim().is_empty() {
-        Arc::new(InMemoryShardStore::new())
+        Arc::new(InMemoryTestShardStore::new())
     } else {
         let cps: Vec<String> = args
             .scylla_contact_points
@@ -444,30 +449,59 @@ async fn main() -> Result<()> {
     };
 
     let redis: Arc<dyn LeaseStore> = if args.redis_url.trim().is_empty() {
-        Arc::new(InMemoryLeaseStore::new())
+        Arc::new(InMemoryTestLeaseStore::new())
     } else {
         Arc::new(RedisLeaseStore::connect(&args.redis_url).await?)
     };
 
     let edge_store: Arc<dyn EdgeStore> = if args.edge_redis_url.trim().is_empty() {
-        Arc::new(InMemoryEdgeStore::new())
+        Arc::new(InMemoryTestEdgeStore::new())
     } else {
         Arc::new(RedisEdgeStore::connect(&args.edge_redis_url).await?)
     };
 
     let producer: Arc<dyn DispatchProducer> = if args.kafka_brokers.trim().is_empty() {
-        Arc::new(InMemoryProducer::new())
+        Arc::new(InMemoryTestDispatchProducer::new())
     } else {
         Arc::new(KafkaDispatchProducer::new(&args.kafka_brokers)?)
     };
 
     let claim_check: Arc<dyn ClaimCheckStore> = if args.s3_endpoint.trim().is_empty() {
-        Arc::new(InMemoryClaimCheckStore::new())
+        Arc::new(InMemoryTestClaimCheckStore::new())
     } else {
         Arc::new(S3ClaimCheckStore::new(&args.s3_endpoint, &args.s3_bucket)?)
     };
 
     let xds = XdsControlPlane::new();
+    let router: Arc<dyn SchedulerNodeRouter> = if args.scylla_contact_points.trim().is_empty() {
+        Arc::new(InMemoryTestSchedulerNodeRouter::with_xds(xds.clone()))
+    } else {
+        Arc::new(HttpSchedulerNodeRouter::direct_with_xds(
+            xds.clone(),
+            args.scheduler_node_port,
+        )?)
+    };
+    // Keep Control Plane's xDS route table synced with ScyllaDB `shard_leases` so dashboard
+    // job submissions, Phase 2 wheel evictions, and cluster topology views reflect live shard owners.
+    if !args.scylla_contact_points.trim().is_empty() {
+        let xds_sync = xds.clone();
+        let store_sync = store.clone();
+        let node_port = args.scheduler_node_port;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            loop {
+                interval.tick().await;
+                match store_sync.list_shard_leases(None).await {
+                    Ok(leases) => {
+                        let _ = xds_sync
+                            .reconcile_from_leases(&leases, |owner| format!("{owner}:{node_port}"));
+                    }
+                    Err(err) => warn!(error = %err, "control-plane xds shard_leases sync error"),
+                }
+            }
+        });
+    }
+
     let ingress = Arc::new(
         IngressService::new(
             args.total_shards,
@@ -476,7 +510,7 @@ async fn main() -> Result<()> {
             producer.clone(),
             claim_check,
             xds.clone(),
-            Arc::new(LocalNodeRouter::new()),
+            router,
         )
         .with_edge_store(edge_store)
         .with_local_region(args.local_region.clone()),
@@ -543,7 +577,16 @@ async fn main() -> Result<()> {
         .route(
             "/api/v1/jobs/submit",
             post(
-                |State(c): State<Arc<ControlPlaneService>>, Json(items): Json<Vec<SubmitJobItem>>| async move {
+                |State(c): State<Arc<ControlPlaneService>>,
+                 Json(mut items): Json<Vec<SubmitJobItem>>| async move {
+                    // Enforce public-API invariants on dashboard submissions: server always mints
+                    // UUIDv7 `job_id` and `tenant_policies` remains the sole residency source of truth.
+                    for item in &mut items {
+                        item.job_id = None;
+                        item.parent_job_id = None;
+                        item.is_recurring = false;
+                        item.data_residency = None;
+                    }
                     match c.submit_jobs(items, Utc::now().timestamp_millis()).await {
                         Ok(res) => (StatusCode::OK, Json(serde_json::json!({ "results": res }))),
                         Err(e) => {

@@ -1,7 +1,7 @@
 //! Kafka producer abstraction for dispatch, deferred, DLQ, lifecycle, and BYOW tenant topics.
 //!
 //! Provides a production `rdkafka::FutureProducer` implementation alongside a
-//! deterministic in-memory test double (`InMemoryProducer`).
+//! deterministic in-memory test double (`crate::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer`).
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -70,62 +70,6 @@ impl DispatchProducer for KafkaDispatchProducer {
     }
 }
 
-/// Captured message record stored by [`InMemoryProducer`] for test assertions.
-#[derive(Debug, Clone)]
-pub struct RecordedMessage {
-    pub topic: String,
-    pub key: String,
-    pub payload: Vec<u8>,
-    pub headers: HashMap<String, String>,
-}
-
-/// Deterministic in-memory producer for fast unit & integration tests.
-#[derive(Default, Clone)]
-pub struct InMemoryProducer {
-    messages: Arc<Mutex<Vec<RecordedMessage>>>,
-}
-
-impl InMemoryProducer {
-    /// Creates an empty in-memory producer.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Returns a snapshot of all messages produced across all topics.
-    pub fn messages(&self) -> Vec<RecordedMessage> {
-        self.messages.lock().clone()
-    }
-
-    /// Returns all captured messages targeting `topic` in produce order.
-    pub fn messages_for_topic(&self, topic: &str) -> Vec<RecordedMessage> {
-        self.messages
-            .lock()
-            .iter()
-            .filter(|m| m.topic == topic)
-            .cloned()
-            .collect()
-    }
-}
-
-#[async_trait]
-impl DispatchProducer for InMemoryProducer {
-    async fn send(
-        &self,
-        topic: &str,
-        key: &str,
-        payload: &[u8],
-        headers: &HashMap<String, String>,
-    ) -> Result<()> {
-        self.messages.lock().push(RecordedMessage {
-            topic: topic.to_string(),
-            key: key.to_string(),
-            payload: payload.to_vec(),
-            headers: headers.clone(),
-        });
-        Ok(())
-    }
-}
-
 /// Topic-aware dual-cluster producer implementing our 2-cluster-per-region isolation architecture:
 /// - Routes `jobs.dispatch.tier0` and `jobs.staging.ephemeral` to `kafka-realtime` (zero bulk I/O contention).
 /// - Routes all remaining 11 topics (`tier1`, `tier2`, `*.deferred`, `jobs.dlq.*`, `jobs.ingress.buffered`,
@@ -167,11 +111,12 @@ impl DispatchProducer for DualClusterDispatchProducer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
 
     #[tokio::test]
     async fn dual_cluster_producer_isolates_realtime_from_bulk_topics() {
-        let rt = Arc::new(InMemoryProducer::new());
-        let bulk = Arc::new(InMemoryProducer::new());
+        let rt = Arc::new(InMemoryTestDispatchProducer::new());
+        let bulk = Arc::new(InMemoryTestDispatchProducer::new());
         let dual = DualClusterDispatchProducer::new(rt.clone(), bulk.clone());
         let h = HashMap::new();
 

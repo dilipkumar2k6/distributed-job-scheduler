@@ -418,6 +418,11 @@ pub struct TaskExecutionEnvelope {
 
 impl TaskExecutionEnvelope {
     /// Mints a time-ordered UUIDv7 job identifier (`job_<uuidv7>`) for locality in LSM/B-tree indexes.
+    /// Mints a k-sortable UUIDv7 job ID (`job_<uuidv7>`) backed by the OS CSPRNG (`getrandom()`).
+    ///
+    /// Note: Never replace `Uuid::now_v7()` with a non-cryptographic or fixed-seed PRNG; its 74 bits
+    /// of per-millisecond CSPRNG entropy keep regional collision probability below ~1 in 1.2M years
+    /// at 1M jobs/sec, and all Redis/ScyllaDB/S3 keys are further tenant-namespaced for defense-in-depth.
     pub fn mint_job_id() -> String {
         format!("job_{}", Uuid::now_v7())
     }

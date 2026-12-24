@@ -12,18 +12,22 @@ use axum::{
 };
 use chrono::Utc;
 use clap::Parser;
-use ingress_service::claim_check::{ClaimCheckStore, InMemoryClaimCheckStore, S3ClaimCheckStore};
-use ingress_service::ingress::{
-    HttpNodeRouter, IngressService, LocalNodeRouter, SchedulerNodeRouter, SubmitJobItem,
-};
+use ingress_service::in_memory_test_claim_check_store::InMemoryTestClaimCheckStore;
+use ingress_service::in_memory_test_scheduler_node_router::InMemoryTestSchedulerNodeRouter;
+use ingress_service::ingress_models::SubmitJobItem;
+use ingress_service::ingress_service::IngressService;
+use ingress_service::payload_offload_store::{ClaimCheckStore, S3ClaimCheckStore};
+use ingress_service::scheduler_node_router::{HttpSchedulerNodeRouter, SchedulerNodeRouter};
+use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
 use kafka_kit::producer::{
-    DispatchProducer, DualClusterDispatchProducer, InMemoryProducer, KafkaDispatchProducer,
+    DispatchProducer, DualClusterDispatchProducer, KafkaDispatchProducer,
 };
-use redis_kit::{
-    EdgeStore, InMemoryEdgeStore, InMemoryLeaseStore, LeaseStore, RedisEdgeStore, RedisLeaseStore,
-};
+use redis_kit::in_memory_test_edge_store::InMemoryTestEdgeStore;
+use redis_kit::in_memory_test_lease_store::InMemoryTestLeaseStore;
+use redis_kit::{EdgeStore, LeaseStore, RedisEdgeStore, RedisLeaseStore};
 use scheduler_coordinator::xds_server::XdsControlPlane;
-use scylla_kit::{InMemoryShardStore, ScyllaShardStore, ShardStore};
+use scylla_kit::in_memory_test_shard_store::InMemoryTestShardStore;
+use scylla_kit::{ScyllaShardStore, ShardStore};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use telemetry_kit::{init_tracing, serve_metrics, WorkerMetrics};
@@ -50,6 +54,11 @@ struct Args {
     kafka_brokers: String,
     #[arg(long, env = "KAFKA_REALTIME_BROKERS", default_value = "")]
     kafka_realtime_brokers: String,
+    /// Optional Envoy Delta-xDS Smart-LB base URL (e.g. `http://127.0.0.1:15001`).
+    /// When set, `ingress-service` sends `StageTaskBatch`/`EvictFromWheel` directly to Envoy with
+    /// `x-virtual-shard-id` and does NOT poll ScyllaDB `shard_leases` itself.
+    #[arg(long, env = "ENVOY_XDS_ROUTER_URL", default_value = "")]
+    envoy_xds_router_url: String,
     #[arg(long, env = "SCHEDULER_NODE_PORT", default_value_t = 50051)]
     scheduler_node_port: u16,
     #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:8080")]
@@ -66,7 +75,7 @@ async fn main() -> Result<()> {
     // Wire each infrastructure dependency to its production client when configured,
     // falling back to an in-memory implementation so the binary can run standalone locally.
     let store: Arc<dyn ShardStore> = if args.scylla_contact_points.trim().is_empty() {
-        Arc::new(InMemoryShardStore::new())
+        Arc::new(InMemoryTestShardStore::new())
     } else {
         let cps: Vec<String> = args
             .scylla_contact_points
@@ -79,13 +88,13 @@ async fn main() -> Result<()> {
     };
 
     let redis: Arc<dyn LeaseStore> = if args.redis_url.trim().is_empty() {
-        Arc::new(InMemoryLeaseStore::new())
+        Arc::new(InMemoryTestLeaseStore::new())
     } else {
         Arc::new(RedisLeaseStore::connect(&args.redis_url).await?)
     };
 
     let bulk_producer: Arc<dyn DispatchProducer> = if args.kafka_brokers.trim().is_empty() {
-        Arc::new(InMemoryProducer::new())
+        Arc::new(InMemoryTestDispatchProducer::new())
     } else {
         Arc::new(KafkaDispatchProducer::new(&args.kafka_brokers)?)
     };
@@ -98,42 +107,48 @@ async fn main() -> Result<()> {
     };
 
     let edge_store: Arc<dyn EdgeStore> = if args.edge_redis_url.trim().is_empty() {
-        Arc::new(InMemoryEdgeStore::new())
+        Arc::new(InMemoryTestEdgeStore::new())
     } else {
         Arc::new(RedisEdgeStore::connect(&args.edge_redis_url).await?)
     };
 
     let claim_check: Arc<dyn ClaimCheckStore> = if args.s3_endpoint.trim().is_empty() {
-        Arc::new(InMemoryClaimCheckStore::new())
+        Arc::new(InMemoryTestClaimCheckStore::new())
     } else {
         Arc::new(S3ClaimCheckStore::new(&args.s3_endpoint, &args.s3_bucket)?)
     };
 
-    let router: Arc<dyn SchedulerNodeRouter> = if args.scylla_contact_points.trim().is_empty() {
-        Arc::new(LocalNodeRouter::new())
-    } else {
-        Arc::new(HttpNodeRouter::new(args.scheduler_node_port)?)
-    };
-
     let xds = XdsControlPlane::new();
-    // Background 500ms xDS route-table sync from authoritative ScyllaDB `scheduler_strong.shard_leases`
-    // so every ingress pod in every AZ routes Band 2/3 pushes & Phase 2 evictions to the live shard owner.
-    let xds_sync = xds.clone();
-    let store_sync = store.clone();
-    let node_port = args.scheduler_node_port;
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
-        loop {
-            interval.tick().await;
-            match store_sync.list_shard_leases(None).await {
-                Ok(leases) => {
-                    let _ = xds_sync
-                        .reconcile_from_leases(&leases, |owner| format!("{owner}:{node_port}"));
+    let router: Arc<dyn SchedulerNodeRouter> = if !args.envoy_xds_router_url.trim().is_empty() {
+        // Production Envoy Delta-xDS Smart-LB mode: Envoy owns shard-to-pod discovery.
+        Arc::new(HttpSchedulerNodeRouter::via_envoy(
+            &args.envoy_xds_router_url,
+        )?)
+    } else if args.scylla_contact_points.trim().is_empty() {
+        Arc::new(InMemoryTestSchedulerNodeRouter::with_xds(xds.clone()))
+    } else {
+        // Direct-xDS fallback when no Envoy sidecar is configured: sync shard_leases internally.
+        let xds_sync = xds.clone();
+        let store_sync = store.clone();
+        let node_port = args.scheduler_node_port;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            loop {
+                interval.tick().await;
+                match store_sync.list_shard_leases(None).await {
+                    Ok(leases) => {
+                        let _ = xds_sync
+                            .reconcile_from_leases(&leases, |owner| format!("{owner}:{node_port}"));
+                    }
+                    Err(err) => warn!(error = %err, "ingress xds shard_leases sync error"),
                 }
-                Err(err) => warn!(error = %err, "ingress xds shard_leases sync error"),
             }
-        }
-    });
+        });
+        Arc::new(HttpSchedulerNodeRouter::direct_with_xds(
+            xds.clone(),
+            args.scheduler_node_port,
+        )?)
+    };
 
     let svc = Arc::new(
         IngressService::new(

@@ -166,7 +166,7 @@ pub fn parse_defer_headers(headers: &HashMap<String, String>) -> (i64, u32) {
 mod tests {
     use super::*;
     use common_types::{ExecutionTarget, InvocationType, PayloadDescriptor, RetryPolicy};
-    use kafka_kit::producer::InMemoryProducer;
+    use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
 
     fn sample_env(deadline: Option<i64>) -> TaskExecutionEnvelope {
         TaskExecutionEnvelope {
@@ -223,7 +223,7 @@ mod tests {
 
     #[tokio::test]
     async fn forward_or_dlq_routes_matured_to_active_and_max_hops_to_dlq() {
-        let producer = Arc::new(InMemoryProducer::new());
+        let producer = Arc::new(InMemoryTestDispatchProducer::new());
         let prod_dyn: Arc<dyn DispatchProducer> = producer.clone();
         let metrics = Arc::new(WorkerMetrics::new().unwrap());
         let payload = serde_json::to_vec(&sample_env(None)).unwrap();

@@ -1,0 +1,10 @@
+# Purpose: Keep at least 2 of 3 AZ Envoy Shard-Router pods available during upgrades/drains.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: envoy-shard-router-pdb
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: envoy-shard-router

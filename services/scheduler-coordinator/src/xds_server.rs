@@ -161,4 +161,199 @@ impl XdsControlPlane {
     pub fn subscribe_deltas(&self) -> broadcast::Receiver<XdsDelta> {
         self.delta_tx.subscribe()
     }
+
+    /// Sanitizes a `scheduler-node` ID/hostname into a valid Envoy cluster name.
+    pub fn envoy_cluster_name(owner_node_id: &str) -> String {
+        let clean: String = owner_node_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        format!("scheduler_node_{clean}")
+    }
+
+    /// Builds a native Envoy v3 REST-xDS **RDS** (`POST /v3/discovery:routes`) `DiscoveryResponse`.
+    ///
+    /// Produces a `RouteConfiguration` (`scheduler_shard_routes`) with one exact-header match rule
+    /// per `virtual_shard_id` (`x-virtual-shard-id: "<shard_id>"`), routing directly to the owning
+    /// `scheduler-node` Envoy cluster and stamping `x-shard-fencing-token: "<fencing_token>"` on
+    /// the upstream request so `scheduler-node` enforces monotonic fencing without Ingress knowing
+    /// pod topology.
+    pub fn envoy_rds_v3_response(&self) -> serde_json::Value {
+        let st = self.inner.read();
+        let version = st.version.to_string();
+        let nonce = format!("rds-nonce-{}", st.version);
+
+        let routes: Vec<serde_json::Value> = st
+            .routes
+            .values()
+            .map(|entry| {
+                let cluster = Self::envoy_cluster_name(&entry.owner_node_id);
+                serde_json::json!({
+                    "match": {
+                        "prefix": "/",
+                        "headers": [
+                            {
+                                "name": "x-virtual-shard-id",
+                                "string_match": {
+                                    "exact": entry.virtual_shard_id.to_string()
+                                }
+                            }
+                        ]
+                    },
+                    "route": {
+                        "cluster": cluster,
+                        "timeout": "5s"
+                    },
+                    "request_headers_to_add": [
+                        {
+                            "header": {
+                                "key": "x-shard-fencing-token",
+                                "value": entry.fencing_token.to_string()
+                            },
+                            "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"
+                        }
+                    ]
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "version_info": version,
+            "nonce": nonce,
+            "type_url": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
+            "resources": [
+                {
+                    "@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
+                    "name": "scheduler_shard_routes",
+                    "virtual_hosts": [
+                        {
+                            "name": "scheduler_shards",
+                            "domains": ["*"],
+                            "routes": routes
+                        }
+                    ]
+                }
+            ]
+        })
+    }
+
+    /// Builds a native Envoy v3 REST-xDS **CDS** (`POST /v3/discovery:clusters`) `DiscoveryResponse`.
+    ///
+    /// Produces one `STRICT_DNS` Envoy `Cluster` per unique owning `scheduler-node` pod so Envoy
+    /// maintains warm HTTP/2 connection pools to every active `scheduler-node` (`:50051`).
+    pub fn envoy_cds_v3_response(&self) -> serde_json::Value {
+        let st = self.inner.read();
+        let version = st.version.to_string();
+        let nonce = format!("cds-nonce-{}", st.version);
+
+        let mut unique_nodes: BTreeMap<String, String> = BTreeMap::new();
+        for entry in st.routes.values() {
+            unique_nodes
+                .entry(entry.owner_node_id.clone())
+                .or_insert_with(|| entry.grpc_endpoint.clone());
+        }
+
+        let resources: Vec<serde_json::Value> = unique_nodes
+            .into_iter()
+            .map(|(owner_node_id, endpoint)| {
+                let cluster = Self::envoy_cluster_name(&owner_node_id);
+                let (host, port) = endpoint
+                    .rsplit_once(':')
+                    .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h.to_string(), port)))
+                    .unwrap_or_else(|| (owner_node_id.clone(), 50051));
+                serde_json::json!({
+                    "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+                    "name": cluster,
+                    "type": "STRICT_DNS",
+                    "connect_timeout": "1s",
+                    "lb_policy": "ROUND_ROBIN",
+                    "load_assignment": {
+                        "cluster_name": cluster,
+                        "endpoints": [
+                            {
+                                "lb_endpoints": [
+                                    {
+                                        "endpoint": {
+                                            "address": {
+                                                "socket_address": {
+                                                    "address": host,
+                                                    "port_value": port
+                                                }
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "version_info": version,
+            "nonce": nonce,
+            "type_url": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+            "resources": resources
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envoy_v3_rds_and_cds_emit_shard_header_routes_and_clusters() {
+        let xds = XdsControlPlane::new();
+        xds.publish_upsert(vec![
+            ShardRouteEntry {
+                virtual_shard_id: 7,
+                owner_node_id: "scheduler-node-0".to_string(),
+                owner_az: "us-east1-a".to_string(),
+                grpc_endpoint: "scheduler-node-0.scheduler-node-headless:50051".to_string(),
+                fencing_token: 3,
+            },
+            ShardRouteEntry {
+                virtual_shard_id: 42,
+                owner_node_id: "scheduler-node-1".to_string(),
+                owner_az: "us-east1-b".to_string(),
+                grpc_endpoint: "scheduler-node-1.scheduler-node-headless:50051".to_string(),
+                fencing_token: 9,
+            },
+        ]);
+
+        let rds = xds.envoy_rds_v3_response();
+        assert_eq!(rds["version_info"], "1");
+        let routes = rds["resources"][0]["virtual_hosts"][0]["routes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(
+            routes[0]["match"]["headers"][0]["string_match"]["exact"],
+            "7"
+        );
+        assert_eq!(routes[0]["route"]["cluster"], "scheduler_node_scheduler_node_0");
+        assert_eq!(
+            routes[0]["request_headers_to_add"][0]["header"]["key"],
+            "x-shard-fencing-token"
+        );
+        assert_eq!(
+            routes[0]["request_headers_to_add"][0]["header"]["value"],
+            "3"
+        );
+
+        let cds = xds.envoy_cds_v3_response();
+        let clusters = cds["resources"].as_array().unwrap();
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(clusters[1]["name"], "scheduler_node_scheduler_node_1");
+        assert_eq!(
+            clusters[1]["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]["socket_address"]["address"],
+            "scheduler-node-1.scheduler-node-headless"
+        );
+        assert_eq!(
+            clusters[1]["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]["socket_address"]["port_value"],
+            50051
+        );
+    }
 }

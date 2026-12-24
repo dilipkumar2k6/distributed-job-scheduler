@@ -1,0 +1,73 @@
+# Purpose: Regional 3-AZ Shard-Aware Smart Load Balancer (Envoy v3 xDS) routing Ingress
+# `StageTaskBatch` & `EvictFromWheel` RPCs to the exact owning `scheduler-node` pod.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: envoy-shard-router
+  labels:
+    app: envoy-shard-router
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: envoy-shard-router
+  template:
+    metadata:
+      labels:
+        app: envoy-shard-router
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9901"
+        prometheus.io/path: "/stats/prometheus"
+    spec:
+      # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
+      nodeSelector:
+        topology.kubernetes.io/jurisdiction: "__JURISDICTION__"
+        topology.kubernetes.io/region: "__REGION__"
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: envoy-shard-router
+      containers:
+        - name: envoy
+          image: envoyproxy/envoy:v1.31-latest
+          args:
+            - "-c"
+            - "/etc/envoy/envoy.yaml"
+            - "--service-cluster"
+            - "envoy-shard-router"
+          ports:
+            - containerPort: 15001
+              name: shard-router
+            - containerPort: 9901
+              name: admin
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 9901
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: 9901
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - name: envoy-config
+              mountPath: /etc/envoy
+              readOnly: true
+      volumes:
+        - name: envoy-config
+          configMap:
+            name: envoy-shard-router-config

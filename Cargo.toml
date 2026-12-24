@@ -15,6 +15,7 @@ members = [
     "services/recurring-engine",
     "services/control-plane",
     "tools/job-gen",
+    "tools/sovereign-e2e",
 ]
 
 [workspace.package]

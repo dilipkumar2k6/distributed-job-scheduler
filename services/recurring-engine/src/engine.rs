@@ -5,7 +5,8 @@ use crate::cron::{deterministic_child_job_id, MisfirePolicy, OverlapPolicy, Sche
 use anyhow::{anyhow, Result};
 use common_types::{ExecutionTarget, PriorityTier, RetryPolicy};
 use dashmap::DashMap;
-use ingress_service::ingress::{IngressService, SubmitJobItem, SubmitJobResult};
+use ingress_service::batch_submit_client::BatchSubmitClient;
+use ingress_service::ingress_models::{SubmitJobItem, SubmitJobResult};
 use scylla_kit::{RecurringDefinitionRow, ShardStore};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -57,17 +58,18 @@ pub struct RecurringBaton {
 /// Recurring & Cron Job Lifecycle Engine:
 /// - Manages schedule definitions (`Active | Paused | Cancelled | Completed`)
 /// - Consumes baton passes from `jobs.recurring.project`
-/// - Projects deterministic `UUIDv5` child jobs back through `IngressService` (4-band routing)
+/// - Projects deterministic `UUIDv5` child jobs via [`BatchSubmitClient`] (HTTP to
+///   `/internal/v1/jobs/batchSubmit` in production; in-process `IngressService` in E2E tests)
 pub struct RecurringEngine {
     schedules: DashMap<String, RecurringSchedule>,
-    ingress: Arc<IngressService>,
+    ingress: Arc<dyn BatchSubmitClient>,
     /// Optional durable store (`scheduler_strong.recurring_job_definitions`) so schedules survive pod restarts.
     store: Option<Arc<dyn ShardStore>>,
 }
 
 impl RecurringEngine {
-    /// Creates a new `RecurringEngine` backed by the provided `IngressService` for child projection.
-    pub fn new(ingress: Arc<IngressService>) -> Self {
+    /// Creates a new `RecurringEngine` backed by the provided [`BatchSubmitClient`] for child projection.
+    pub fn new(ingress: Arc<dyn BatchSubmitClient>) -> Self {
         Self {
             schedules: DashMap::new(),
             ingress,

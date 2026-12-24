@@ -16,9 +16,11 @@ use clap::Parser;
 use scheduler_coordinator::coordinator::{
     CoordinatorConfig, HeartbeatRequest, RegisterNodeRequest, SchedulerCoordinator,
 };
-use scheduler_coordinator::election::{EtcdLeaderElector, InMemoryLeaderElector, LeaderElector};
+use scheduler_coordinator::election::{EtcdLeaderElector, LeaderElector};
+use scheduler_coordinator::in_memory_test_leader_elector::InMemoryTestLeaderElector;
 use scheduler_coordinator::xds_server::XdsControlPlane;
-use scylla_kit::{InMemoryShardStore, ScyllaShardStore, ShardStore};
+use scylla_kit::in_memory_test_shard_store::InMemoryTestShardStore;
+use scylla_kit::{ScyllaShardStore, ShardStore};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -69,13 +71,13 @@ async fn main() -> Result<()> {
     // Fall back to in-memory implementations when external cluster endpoints are omitted
     // so local dev and integration tests can boot without etcd or ScyllaDB.
     let elector: Arc<dyn LeaderElector> = if args.etcd_endpoint.trim().is_empty() {
-        Arc::new(InMemoryLeaderElector::new())
+        Arc::new(InMemoryTestLeaderElector::new())
     } else {
         Arc::new(EtcdLeaderElector::new(&args.etcd_endpoint))
     };
 
     let store: Arc<dyn ShardStore> = if args.scylla_contact_points.trim().is_empty() {
-        Arc::new(InMemoryShardStore::new())
+        Arc::new(InMemoryTestShardStore::new())
     } else {
         let cps: Vec<String> = args
             .scylla_contact_points
@@ -138,13 +140,28 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Spawn Envoy Delta-xDS HTTP/JSON server on :18000
+    // Spawn Envoy Delta-xDS & Native Envoy v3 REST-xDS server on :18000
     let xds_coord = coord.clone();
     let xds_app = Router::new()
         .route(
             "/xds/snapshot",
             get(|State(c): State<Arc<SchedulerCoordinator>>| async move {
                 Json(c.xds.snapshot())
+            }),
+        )
+        // Native Envoy v3 REST-xDS RDS endpoint: returns `x-virtual-shard-id` header-match routes
+        // and injects `x-shard-fencing-token` for the regional `envoy-shard-router` Smart LB.
+        .route(
+            "/v3/discovery:routes",
+            post(|State(c): State<Arc<SchedulerCoordinator>>| async move {
+                Json(c.xds.envoy_rds_v3_response())
+            }),
+        )
+        // Native Envoy v3 REST-xDS CDS endpoint: returns one `STRICT_DNS` cluster per owning `scheduler-node`.
+        .route(
+            "/v3/discovery:clusters",
+            post(|State(c): State<Arc<SchedulerCoordinator>>| async move {
+                Json(c.xds.envoy_cds_v3_response())
             }),
         )
         .route(

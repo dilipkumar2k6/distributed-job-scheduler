@@ -1,0 +1,17 @@
+# Purpose: Internal regional ClusterIP Service for the Envoy Shard-Aware Smart Load Balancer.
+apiVersion: v1
+kind: Service
+metadata:
+  name: envoy-shard-router
+  labels:
+    app: envoy-shard-router
+spec:
+  selector:
+    app: envoy-shard-router
+  ports:
+    - name: shard-router
+      port: 15001
+      targetPort: 15001
+    - name: admin
+      port: 9901
+      targetPort: 9901

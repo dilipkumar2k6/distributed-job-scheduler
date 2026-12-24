@@ -159,6 +159,7 @@ impl TaskExecutor {
         let hb_done = CancellationToken::new();
         let hb_stop = hb_done.clone();
         let hb_store = self.lease_store.clone();
+        let hb_tenant = env.tenant_id.clone();
         let hb_job = env.job_id.clone();
         let hb_worker = self.worker_id.clone();
         let hb_metrics = self.metrics.clone();
@@ -174,7 +175,7 @@ impl TaskExecutor {
                     _ = ticker.tick() => {
                         // Redis Lua CAS verifies `(worker_id, fencing_token)` still own the lease
                         // before extending TTL; a false result means another worker took over.
-                        match hb_store.renew_lease_cas(&hb_job, &hb_worker, fencing_token, LEASE_TTL_MS).await {
+                        match hb_store.renew_lease_cas(&hb_tenant, &hb_job, &hb_worker, fencing_token, LEASE_TTL_MS).await {
                             Ok(true) => {}
                             Ok(false) => {
                                 warn!(job_id = %hb_job, token = fencing_token, "CAS heartbeat rejected — cancelling zombie execution");
@@ -259,7 +260,7 @@ impl TaskExecutor {
                     // can acquire immediately without waiting for `LEASE_TTL_MS` to expire.
                     let _ = self
                         .lease_store
-                        .release_lease_cas(&env.job_id, &self.worker_id, fencing_token)
+                        .release_lease_cas(&env.tenant_id, &env.job_id, &self.worker_id, fencing_token)
                         .await;
                     let backoff_ms = env
                         .retry_policy

@@ -10,18 +10,24 @@ use axum::{
 };
 use chrono::Utc;
 use clap::Parser;
-use ingress_service::claim_check::{ClaimCheckStore, InMemoryClaimCheckStore, S3ClaimCheckStore};
-use ingress_service::ingress::{IngressService, LocalNodeRouter};
+use ingress_service::batch_submit_client::{BatchSubmitClient, HttpBatchSubmitClient};
+use ingress_service::in_memory_test_claim_check_store::InMemoryTestClaimCheckStore;
+use ingress_service::in_memory_test_scheduler_node_router::InMemoryTestSchedulerNodeRouter;
+use ingress_service::ingress_service::IngressService;
+use ingress_service::payload_offload_store::{ClaimCheckStore, S3ClaimCheckStore};
+use ingress_service::scheduler_node_router::{HttpSchedulerNodeRouter, SchedulerNodeRouter};
 use kafka_kit::build_consumer_config;
-use kafka_kit::producer::{DispatchProducer, InMemoryProducer, KafkaDispatchProducer};
+use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
+use kafka_kit::producer::{DispatchProducer, KafkaDispatchProducer};
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::Message;
 use recurring_engine::engine::{RecurringBaton, RecurringEngine, RecurringSchedule};
-use redis_kit::{
-    EdgeStore, InMemoryEdgeStore, InMemoryLeaseStore, LeaseStore, RedisEdgeStore, RedisLeaseStore,
-};
+use redis_kit::in_memory_test_edge_store::InMemoryTestEdgeStore;
+use redis_kit::in_memory_test_lease_store::InMemoryTestLeaseStore;
+use redis_kit::{EdgeStore, LeaseStore, RedisEdgeStore, RedisLeaseStore};
 use scheduler_coordinator::xds_server::XdsControlPlane;
-use scylla_kit::{InMemoryShardStore, ScyllaShardStore, ShardStore};
+use scylla_kit::in_memory_test_shard_store::InMemoryTestShardStore;
+use scylla_kit::{ScyllaShardStore, ShardStore};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use telemetry_kit::{init_tracing, serve_metrics, WorkerMetrics};
@@ -46,6 +52,13 @@ struct Args {
     s3_endpoint: String,
     #[arg(long, env = "S3_BUCKET", default_value = "scheduler-claim-check")]
     s3_bucket: String,
+    /// Production Ingress Service base URL (e.g. `http://ingress-service:8080`).
+    /// When set, `recurring-engine` submits projected UUIDv5 children over HTTP to
+    /// `/internal/v1/jobs/batchSubmit` instead of embedding an in-process `IngressService`.
+    #[arg(long, env = "INGRESS_SERVICE_URL", default_value = "")]
+    ingress_service_url: String,
+    #[arg(long, env = "SCHEDULER_NODE_PORT", default_value_t = 50051)]
+    scheduler_node_port: u16,
     #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:8082")]
     listen_addr: SocketAddr,
     #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9096")]
@@ -59,7 +72,7 @@ async fn main() -> Result<()> {
 
     // Wire production infrastructure clients when configured; fall back to in-memory stores for local runs.
     let store: Arc<dyn ShardStore> = if args.scylla_contact_points.trim().is_empty() {
-        Arc::new(InMemoryShardStore::new())
+        Arc::new(InMemoryTestShardStore::new())
     } else {
         let cps: Vec<String> = args
             .scylla_contact_points
@@ -71,46 +84,81 @@ async fn main() -> Result<()> {
         Arc::new(ScyllaShardStore::connect(&cps).await?)
     };
 
-    let redis: Arc<dyn LeaseStore> = if args.redis_url.trim().is_empty() {
-        Arc::new(InMemoryLeaseStore::new())
+    let ingress_client: Arc<dyn BatchSubmitClient> = if !args.ingress_service_url.trim().is_empty()
+    {
+        // Production decoupled microservice mode: call `ingress-service` over HTTP
+        // (`/internal/v1/jobs/batchSubmit`) instead of embedding storage/broker clients here.
+        info!(url = %args.ingress_service_url, "recurring-engine using remote HttpBatchSubmitClient");
+        Arc::new(HttpBatchSubmitClient::new(&args.ingress_service_url)?)
     } else {
-        Arc::new(RedisLeaseStore::connect(&args.redis_url).await?)
-    };
+        let redis: Arc<dyn LeaseStore> = if args.redis_url.trim().is_empty() {
+            Arc::new(InMemoryTestLeaseStore::new())
+        } else {
+            Arc::new(RedisLeaseStore::connect(&args.redis_url).await?)
+        };
 
-    let edge_store: Arc<dyn EdgeStore> = if args.edge_redis_url.trim().is_empty() {
-        Arc::new(InMemoryEdgeStore::new())
-    } else {
-        Arc::new(RedisEdgeStore::connect(&args.edge_redis_url).await?)
-    };
+        let edge_store: Arc<dyn EdgeStore> = if args.edge_redis_url.trim().is_empty() {
+            Arc::new(InMemoryTestEdgeStore::new())
+        } else {
+            Arc::new(RedisEdgeStore::connect(&args.edge_redis_url).await?)
+        };
 
-    let producer: Arc<dyn DispatchProducer> = if args.kafka_brokers.trim().is_empty() {
-        Arc::new(InMemoryProducer::new())
-    } else {
-        Arc::new(KafkaDispatchProducer::new(&args.kafka_brokers)?)
-    };
+        let producer: Arc<dyn DispatchProducer> = if args.kafka_brokers.trim().is_empty() {
+            Arc::new(InMemoryTestDispatchProducer::new())
+        } else {
+            Arc::new(KafkaDispatchProducer::new(&args.kafka_brokers)?)
+        };
 
-    let claim_check: Arc<dyn ClaimCheckStore> = if args.s3_endpoint.trim().is_empty() {
-        Arc::new(InMemoryClaimCheckStore::new())
-    } else {
-        Arc::new(S3ClaimCheckStore::new(&args.s3_endpoint, &args.s3_bucket)?)
-    };
+        let claim_check: Arc<dyn ClaimCheckStore> = if args.s3_endpoint.trim().is_empty() {
+            Arc::new(InMemoryTestClaimCheckStore::new())
+        } else {
+            Arc::new(S3ClaimCheckStore::new(&args.s3_endpoint, &args.s3_bucket)?)
+        };
 
-    // Embed an IngressService so projected recurring child jobs flow through the exact same
-    // sovereignty, idempotency, Claim-Check, and 4-band routing pipeline as one-off submissions.
-    let ingress = Arc::new(
-        IngressService::new(
-            args.total_shards,
-            store.clone(),
-            redis,
-            producer,
-            claim_check,
-            XdsControlPlane::new(),
-            Arc::new(LocalNodeRouter::new()),
+        let xds = XdsControlPlane::new();
+        let router: Arc<dyn SchedulerNodeRouter> = if args.scylla_contact_points.trim().is_empty() {
+            Arc::new(InMemoryTestSchedulerNodeRouter::with_xds(xds.clone()))
+        } else {
+            let xds_sync = xds.clone();
+            let store_sync = store.clone();
+            let node_port = args.scheduler_node_port;
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+                loop {
+                    interval.tick().await;
+                    match store_sync.list_shard_leases(None).await {
+                        Ok(leases) => {
+                            let _ = xds_sync.reconcile_from_leases(&leases, |owner| {
+                                format!("{owner}:{node_port}")
+                            });
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "recurring-engine xds shard_leases sync error")
+                        }
+                    }
+                }
+            });
+            Arc::new(HttpSchedulerNodeRouter::direct_with_xds(
+                xds.clone(),
+                args.scheduler_node_port,
+            )?)
+        };
+
+        Arc::new(
+            IngressService::new(
+                args.total_shards,
+                store.clone(),
+                redis,
+                producer,
+                claim_check,
+                xds,
+                router,
+            )
+            .with_edge_store(edge_store)
+            .with_local_region(args.local_region.clone()),
         )
-        .with_edge_store(edge_store)
-        .with_local_region(args.local_region.clone()),
-    );
-    let engine = Arc::new(RecurringEngine::new(ingress).with_store(store));
+    };
+    let engine = Arc::new(RecurringEngine::new(ingress_client).with_store(store));
     match engine.hydrate_from_store().await {
         Ok(n) => info!(loaded_schedules = n, "hydrated recurring schedules from ScyllaDB"),
         Err(err) => warn!(error = %err, "failed to hydrate recurring schedules from ScyllaDB"),

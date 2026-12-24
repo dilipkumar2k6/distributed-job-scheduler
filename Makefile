@@ -2,7 +2,7 @@ CLUSTER_NAME ?= scheduler-sovereign-5region
 SERVICES := dispatch-worker deferred-forwarder scheduler-coordinator scheduler-node ingress-service recurring-engine control-plane
 REGIONS := local-region-us-east local-region-us-central local-region-us-west local-region-eu-west local-region-eu-east
 
-.PHONY: test test-docker build-images k8s-up deploy-all k8s-down
+.PHONY: test test-docker build-images k8s-up deploy-all e2e-live k8s-down
 
 ## Fast local Rust workspace tests (requires local cargo)
 test:
@@ -32,6 +32,15 @@ deploy-all: build-images
 		kubectl apply -k "deploy/k8s/environments/$$env"; \
 	done
 	kubectl apply -k deploy/k8s/geo-lb
+
+## Run real 5-region (3 US + 2 EU) live-cluster Sovereign E2E test suite inside Kubernetes
+e2e-live:
+	docker build --target sovereign-e2e -t sovereign-e2e:local .
+	kind load docker-image sovereign-e2e:local --name $(CLUSTER_NAME)
+	kubectl delete job sovereign-e2e-runner -n geo-edge --ignore-not-found
+	kubectl apply -f deploy/k8s/e2e-job.yaml
+	kubectl wait --for=condition=complete --timeout=300s job/sovereign-e2e-runner -n geo-edge
+	kubectl logs -n geo-edge job/sovereign-e2e-runner
 
 ## Tear down local 5-region sovereign kind cluster
 k8s-down:

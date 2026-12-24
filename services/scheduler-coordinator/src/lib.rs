@@ -7,4 +7,5 @@
 pub mod allocator;
 pub mod coordinator;
 pub mod election;
+pub mod in_memory_test_leader_elector;
 pub mod xds_server;

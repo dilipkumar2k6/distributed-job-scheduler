@@ -62,6 +62,8 @@ spec:
               value: "kafka-realtime-headless:9092"
             - name: S3_ENDPOINT
               value: "http://minio:9000"
+            - name: ENVOY_XDS_ROUTER_URL
+              value: "http://envoy-shard-router:15001"
           ports:
             - containerPort: 8080
               name: http

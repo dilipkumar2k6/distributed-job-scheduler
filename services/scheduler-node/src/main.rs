@@ -13,13 +13,16 @@ use axum::{
 };
 use chrono::Utc;
 use clap::Parser;
+use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
 use kafka_kit::producer::{
-    DispatchProducer, DualClusterDispatchProducer, InMemoryProducer, KafkaDispatchProducer,
+    DispatchProducer, DualClusterDispatchProducer, KafkaDispatchProducer,
 };
-use redis_kit::{InMemoryLeaseStore, LeaseStore, RedisLeaseStore};
+use redis_kit::in_memory_test_lease_store::InMemoryTestLeaseStore;
+use redis_kit::{LeaseStore, RedisLeaseStore};
 use scheduler_node::feeders::{StageError, StageTaskBatchRequest};
 use scheduler_node::node::SchedulerNode;
-use scylla_kit::{InMemoryShardStore, ScyllaShardStore, ShardStore};
+use scylla_kit::in_memory_test_shard_store::InMemoryTestShardStore;
+use scylla_kit::{ScyllaShardStore, ShardStore};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,7 +59,7 @@ async fn main() -> Result<()> {
     // Fall back to in-memory stores/producers when cluster endpoints are unset
     // so local development and smoke runs work without external dependencies.
     let store: Arc<dyn ShardStore> = if args.scylla_contact_points.trim().is_empty() {
-        Arc::new(InMemoryShardStore::new())
+        Arc::new(InMemoryTestShardStore::new())
     } else {
         let cps: Vec<String> = args
             .scylla_contact_points
@@ -69,13 +72,13 @@ async fn main() -> Result<()> {
     };
 
     let redis: Arc<dyn LeaseStore> = if args.redis_url.trim().is_empty() {
-        Arc::new(InMemoryLeaseStore::new())
+        Arc::new(InMemoryTestLeaseStore::new())
     } else {
         Arc::new(RedisLeaseStore::connect(&args.redis_url).await?)
     };
 
     let bulk_producer: Arc<dyn DispatchProducer> = if args.kafka_brokers.trim().is_empty() {
-        Arc::new(InMemoryProducer::new())
+        Arc::new(InMemoryTestDispatchProducer::new())
     } else {
         Arc::new(KafkaDispatchProducer::new(&args.kafka_brokers)?)
     };
@@ -147,7 +150,20 @@ async fn main() -> Result<()> {
         .route(
             "/v1/stage",
             post(
-                |State(n): State<Arc<SchedulerNode>>, Json(req): Json<StageTaskBatchRequest>| async move {
+                |State(n): State<Arc<SchedulerNode>>,
+                 headers: axum::http::HeaderMap,
+                 Json(mut req): Json<StageTaskBatchRequest>| async move {
+                    // When routed through Envoy Shard-Router (`ENVOY_XDS_ROUTER_URL`), Ingress
+                    // leaves `fencing_token == 0` and Envoy RDS injects `x-shard-fencing-token`.
+                    if req.fencing_token == 0 {
+                        if let Some(tok) = headers
+                            .get("x-shard-fencing-token")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                        {
+                            req.fencing_token = tok;
+                        }
+                    }
                     match n.stage_task_batch(req, Utc::now().timestamp_millis()).await {
                         Ok(resp) => (StatusCode::OK, Json(serde_json::json!(resp))),
                         // Map stale fencing tokens to 409 CONFLICT so Ingress refreshes its

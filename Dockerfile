@@ -30,7 +30,8 @@ RUN cargo build --release \
     --bin ingress-service \
     --bin recurring-engine \
     --bin control-plane \
-    --bin job-gen
+    --bin job-gen \
+    --bin sovereign-e2e
 
 # Runtime image: dispatch-worker
 FROM debian:bookworm-slim AS dispatch-worker
@@ -86,3 +87,9 @@ FROM debian:bookworm-slim AS job-gen
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
 COPY --from=build-release /workspace/target/release/job-gen /usr/local/bin/job-gen
 ENTRYPOINT ["/usr/local/bin/job-gen"]
+
+# Runtime image: sovereign-e2e (live 5-region K8s sovereign E2E test runner)
+FROM debian:bookworm-slim AS sovereign-e2e
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
+COPY --from=build-release /workspace/target/release/sovereign-e2e /usr/local/bin/sovereign-e2e
+ENTRYPOINT ["/usr/local/bin/sovereign-e2e"]

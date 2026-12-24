@@ -7,17 +7,19 @@ use common_types::{
     ExecutionTarget, InvocationType, PayloadDescriptor, PriorityTier, RetryPolicy,
     TaskExecutionEnvelope, HEADER_SHARD_FENCING_TOKEN, RECURRING_PROJECT_TOPIC,
 };
-use kafka_kit::producer::InMemoryProducer;
-use redis_kit::{FinalizeOutcome, InMemoryLeaseStore, LeaseStore, PreflightOutcome};
+use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
+use redis_kit::in_memory_test_lease_store::InMemoryTestLeaseStore;
+use redis_kit::{FinalizeOutcome, LeaseStore, PreflightOutcome};
 use scheduler_coordinator::coordinator::{
     CoordinatorConfig, HeartbeatRequest, RegisterNodeRequest, SchedulerCoordinator,
 };
-use scheduler_coordinator::election::InMemoryLeaderElector;
+use scheduler_coordinator::in_memory_test_leader_elector::InMemoryTestLeaderElector;
 use scheduler_coordinator::xds_server::XdsControlPlane;
 use scheduler_node::feeders::{StageError, StageTaskBatchRequest, StageTaskItem};
 use scheduler_node::node::SchedulerNode;
 use scheduler_node::shard_table::ShardState;
-use scylla_kit::{InMemoryShardStore, IngestMode, ScheduledJobRow, ShardStore};
+use scylla_kit::in_memory_test_shard_store::InMemoryTestShardStore;
+use scylla_kit::{IngestMode, ScheduledJobRow, ShardStore};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -99,10 +101,10 @@ async fn e2e_all_six_stages_coordinator_scheduler_redis_kafka_worker() {
     let shard_id: u32 = 42;
 
     // Shared regional infrastructure (ScyllaDB, Redis, Kafka, etcd)
-    let elector = Arc::new(InMemoryLeaderElector::new());
-    let store = Arc::new(InMemoryShardStore::new());
-    let redis = Arc::new(InMemoryLeaseStore::new());
-    let kafka = Arc::new(InMemoryProducer::new());
+    let elector = Arc::new(InMemoryTestLeaderElector::new());
+    let store = Arc::new(InMemoryTestShardStore::new());
+    let redis = Arc::new(InMemoryTestLeaseStore::new());
+    let kafka = Arc::new(InMemoryTestDispatchProducer::new());
 
     // -------------------------------------------------------------------------
     // STAGE 1: Boot Coordinator, Register 2 Nodes, Assign Shard 42 (τ = 1)
@@ -455,7 +457,7 @@ async fn e2e_all_six_stages_coordinator_scheduler_redis_kafka_worker() {
         ))
         .await
         .unwrap();
-    redis.mark_cancelled("job_vuln_cancelled");
+    redis.mark_cancelled("acme", "job_vuln_cancelled");
 
     // 3. Active Worker Lease in Redis -> must be SKIPPED by pre-filter
     store

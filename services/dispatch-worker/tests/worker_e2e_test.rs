@@ -16,8 +16,10 @@ use dispatch_worker::execution::claim_check::PayloadResolver;
 use dispatch_worker::execution::worker_pool::TaskExecutor;
 use dispatch_worker::isolation::circuit_breaker::TenantCircuitBreaker;
 use dispatch_worker::isolation::tenant_semaphore::TenantSemaphoreManager;
-use kafka_kit::producer::{DispatchProducer, InMemoryProducer};
-use redis_kit::{InMemoryLeaseStore, LeaseStore};
+use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
+use kafka_kit::producer::DispatchProducer;
+use redis_kit::in_memory_test_lease_store::InMemoryTestLeaseStore;
+use redis_kit::LeaseStore;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use telemetry_kit::WorkerMetrics;
@@ -81,10 +83,10 @@ fn make_envelope(job_id: &str, tenant: &str, retry_count: u32) -> TaskExecutionE
     }
 }
 
-/// Wires a [`TaskExecutor`] with [`InMemoryLeaseStore`], [`InMemoryProducer`], and [`ScriptedAdapter`].
+/// Wires a [`TaskExecutor`] with [`InMemoryTestLeaseStore`], [`InMemoryTestDispatchProducer`], and [`ScriptedAdapter`].
 fn build_executor(
-    lease_store: Arc<InMemoryLeaseStore>,
-    producer: Arc<InMemoryProducer>,
+    lease_store: Arc<InMemoryTestLeaseStore>,
+    producer: Arc<InMemoryTestDispatchProducer>,
     outcome: ExecutionOutcome,
 ) -> (TaskExecutor, TenantSemaphoreManager, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -115,8 +117,8 @@ fn build_executor(
 
 #[tokio::test]
 async fn e2e_success_commits_redis_terminal_and_deduplicates_redelivery() {
-    let lease = Arc::new(InMemoryLeaseStore::new());
-    let prod = Arc::new(InMemoryProducer::new());
+    let lease = Arc::new(InMemoryTestLeaseStore::new());
+    let prod = Arc::new(InMemoryTestDispatchProducer::new());
     let (exec, sem, calls) = build_executor(lease.clone(), prod.clone(), ExecutionOutcome::Success);
 
     let env = make_envelope("job_ok_1", "payments", 0);
@@ -140,9 +142,9 @@ async fn e2e_success_commits_redis_terminal_and_deduplicates_redelivery() {
 
 #[tokio::test]
 async fn e2e_cancelled_tombstone_skips_execution() {
-    let lease = Arc::new(InMemoryLeaseStore::new());
-    lease.mark_cancelled("job_cancelled_1");
-    let prod = Arc::new(InMemoryProducer::new());
+    let lease = Arc::new(InMemoryTestLeaseStore::new());
+    lease.mark_cancelled("payments", "job_cancelled_1");
+    let prod = Arc::new(InMemoryTestDispatchProducer::new());
     let (exec, sem, calls) = build_executor(lease, prod.clone(), ExecutionOutcome::Success);
 
     let permit = sem.try_acquire("payments").unwrap();
@@ -160,8 +162,8 @@ async fn e2e_cancelled_tombstone_skips_execution() {
 
 #[tokio::test]
 async fn e2e_transient_retries_to_deferred_then_max_retries_routes_to_dlq() {
-    let lease = Arc::new(InMemoryLeaseStore::new());
-    let prod = Arc::new(InMemoryProducer::new());
+    let lease = Arc::new(InMemoryTestLeaseStore::new());
+    let prod = Arc::new(InMemoryTestDispatchProducer::new());
     let (exec, sem, _) = build_executor(
         lease.clone(),
         prod.clone(),
@@ -201,8 +203,8 @@ async fn e2e_transient_retries_to_deferred_then_max_retries_routes_to_dlq() {
 
 #[tokio::test]
 async fn e2e_non_retryable_400_routes_immediately_to_dlq() {
-    let lease = Arc::new(InMemoryLeaseStore::new());
-    let prod = Arc::new(InMemoryProducer::new());
+    let lease = Arc::new(InMemoryTestLeaseStore::new());
+    let prod = Arc::new(InMemoryTestDispatchProducer::new());
     let (exec, sem, _) = build_executor(
         lease,
         prod.clone(),

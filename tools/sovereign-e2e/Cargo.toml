@@ -1,0 +1,19 @@
+[package]
+name = "sovereign-e2e"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+common-types.workspace = true
+redis-kit.workspace = true
+reqwest.workspace = true
+scylla-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

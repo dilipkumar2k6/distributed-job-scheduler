@@ -7,17 +7,19 @@
 use scheduler_coordinator::coordinator::{
     CoordinatorConfig, HeartbeatRequest, RegisterNodeRequest, SchedulerCoordinator,
 };
-use scheduler_coordinator::election::{InMemoryLeaderElector, LeaderElector};
+use scheduler_coordinator::election::LeaderElector;
+use scheduler_coordinator::in_memory_test_leader_elector::InMemoryTestLeaderElector;
 use scheduler_coordinator::xds_server::XdsControlPlane;
-use scylla_kit::{InMemoryShardStore, ShardStore};
+use scylla_kit::in_memory_test_shard_store::InMemoryTestShardStore;
+use scylla_kit::ShardStore;
 use std::sync::Arc;
 
 /// Helper that builds a `SchedulerCoordinator` replica for `group-a` managing shards `0..6`.
 fn make_coord(
     id: &str,
     az: &str,
-    elector: Arc<InMemoryLeaderElector>,
-    store: Arc<InMemoryShardStore>,
+    elector: Arc<InMemoryTestLeaderElector>,
+    store: Arc<InMemoryTestShardStore>,
 ) -> SchedulerCoordinator {
     SchedulerCoordinator::new(
         CoordinatorConfig {
@@ -40,8 +42,8 @@ fn make_coord(
 /// receives the push watch event, wins leadership, and hydrates all shard routes from ScyllaDB.
 #[tokio::test]
 async fn e2e_3az_leader_election_failover_and_scylla_hydration() {
-    let elector = Arc::new(InMemoryLeaderElector::new());
-    let store = Arc::new(InMemoryShardStore::new());
+    let elector = Arc::new(InMemoryTestLeaderElector::new());
+    let store = Arc::new(InMemoryTestShardStore::new());
 
     let coord_a = make_coord("coord-a", "us-central1-a", elector.clone(), store.clone());
     let coord_b = make_coord("coord-b", "us-central1-b", elector.clone(), store.clone());
@@ -97,8 +99,8 @@ async fn e2e_3az_leader_election_failover_and_scylla_hydration() {
 /// the last-known-good ACKed version if Envoy NACKs a subsequent update.
 #[tokio::test]
 async fn e2e_node_crash_1500ms_failover_bumps_fencing_token_and_pushes_delta_xds() {
-    let elector = Arc::new(InMemoryLeaderElector::new());
-    let store = Arc::new(InMemoryShardStore::new());
+    let elector = Arc::new(InMemoryTestLeaderElector::new());
+    let store = Arc::new(InMemoryTestShardStore::new());
     let coord = make_coord("coord-a", "us-central1-a", elector, store.clone());
     assert!(coord.try_become_leader().await.unwrap());
 
@@ -169,8 +171,8 @@ async fn e2e_node_crash_1500ms_failover_bumps_fencing_token_and_pushes_delta_xds
 /// with a strictly incremented fencing token (`1 -> 2`).
 #[tokio::test]
 async fn e2e_graceful_maintenance_drain_migrates_cross_az_with_monotonic_token() {
-    let elector = Arc::new(InMemoryLeaderElector::new());
-    let store = Arc::new(InMemoryShardStore::new());
+    let elector = Arc::new(InMemoryTestLeaderElector::new());
+    let store = Arc::new(InMemoryTestShardStore::new());
     let coord = make_coord("coord-a", "us-central1-a", elector, store.clone());
     assert!(coord.try_become_leader().await.unwrap());
 

@@ -208,9 +208,22 @@ fn parse_field(field: &str, min: u32, max: u32) -> Result<Vec<u32>> {
 
 /// Deterministic UUIDv5 child job ID (`schedule_id + target_epoch_ms`) guaranteeing
 /// exact-once idempotent projection even when duplicate baton passes arrive.
+/// Derives a deterministic child `job_id` (`job_rec_<uuidv5>`) for a recurring occurrence
+/// `(schedule_id, target_epoch_ms)`.
+///
+/// ## Why UUIDv5 (instead of UUIDv7, UUIDv3, or a raw concatenated string)?
+/// - **4-Layer Crash/Rebalance Idempotency**: Multiple `recurring-engine` pods can legitimately
+///   project the same cron tick concurrently (e.g., Kafka redelivery on `jobs.recurring.project`,
+///   consumer rebalance, or the 30s stall reconciler overlapping with a normal baton pass). If
+///   random UUIDv7 were used, an Edge Redis failover/eviction would allow two distinct `job_id`s
+///   to create 2 ScyllaDB rows, 2 Timing Wheel entries, and 2 Worker leases (double execution).
+///   With deterministic UUIDv5, every pod derives the **exact same `job_id`**, collapsing duplicates
+///   independently at Edge Redis, ScyllaDB `PRIMARY KEY`, Timing Wheel dedup, and Worker Redis.
+/// - **Fixed 128-bit UUID Format**: Matches ScyllaDB's `uuid` column type and uniform `job_id`
+///   format across logs/metrics (unlike variable-length strings such as `sched_id#epoch_ms`).
+/// - **SHA-1 over MD5**: RFC 9562 defines two hash-based deterministic UUIDs (v3/MD5 and v5/SHA-1)
+///   and recommends UUIDv5 over legacy MD5-based UUIDv3.
 pub fn deterministic_child_job_id(schedule_id: &str, target_epoch_ms: i64) -> String {
-    // Using UUIDv5 over `schedule_id:target_epoch_ms` ensures that duplicate batons or reconciliation
-    // sweeps always derive the exact same child job ID and collapse in Ingress edge idempotency.
     let name = format!("{schedule_id}:{target_epoch_ms}");
     let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes());
     format!("job_rec_{id}")

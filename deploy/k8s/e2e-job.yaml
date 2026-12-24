@@ -1,0 +1,33 @@
+# Purpose: In-cluster Kubernetes Job executing the real 5-region (3 US + 2 EU) Sovereign E2E
+# test suite against live Envoy Geo-LB, regional Envoy v3 Shard-Routers, ScyllaDB, Redis, Kafka,
+# and MinIO — with zero port-forwarding required.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sovereign-e2e-runner
+  namespace: geo-edge
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: sovereign-e2e-runner
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: sovereign-e2e
+          image: sovereign-e2e:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: GEO_LB_URL
+              value: "http://envoy-geo-lb.geo-edge.svc.cluster.local:8088"
+            - name: RUST_LOG
+              value: "info"
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"

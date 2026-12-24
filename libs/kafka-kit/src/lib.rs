@@ -2,6 +2,7 @@
 //! dual-watermark flow control, contiguous offset tracking, and producer abstractions.
 
 pub mod flow_control;
+pub mod in_memory_test_dispatch_producer;
 pub mod offset_tracker;
 pub mod producer;
 

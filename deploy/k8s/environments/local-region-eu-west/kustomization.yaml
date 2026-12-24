@@ -8,6 +8,7 @@ resources:
   - ../../services/deferred-forwarder
   - ../../services/scheduler-coordinator
   - ../../services/scheduler-node
+  - ../../services/envoy-shard-router
   - ../../services/ingress-service
   - ../../services/recurring-engine
   - ../../services/control-plane
