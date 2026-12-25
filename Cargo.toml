@@ -10,6 +10,8 @@ members = [
     "libs/scylla-kit",
     "services/dispatch-worker",
     "services/deferred-forwarder",
+    "services/ephemeral-staging-consumer",
+    "services/buffered-ingestion-consumer",
     "services/scheduler-coordinator",
     "services/scheduler-node",
     "services/ingress-service",

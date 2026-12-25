@@ -1,0 +1,11 @@
+# Purpose: Keep regional Band 2 Ephemeral Staging Consumers available across AZs during node drains.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ephemeral-staging-consumer-pdb
+  namespace: scheduler
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: ephemeral-staging-consumer

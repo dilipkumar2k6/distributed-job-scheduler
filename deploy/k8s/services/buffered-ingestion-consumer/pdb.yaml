@@ -1,0 +1,11 @@
+# Purpose: Keep regional Band 3/4 Buffered Ingestion Consumers available across AZs during node drains.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: buffered-ingestion-consumer-pdb
+  namespace: scheduler
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: buffered-ingestion-consumer

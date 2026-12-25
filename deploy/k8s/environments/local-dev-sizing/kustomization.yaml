@@ -219,7 +219,7 @@ patches:
 
   - target:
       kind: Deployment
-      name: "(ingress-service|ops-dashboard|recurring-engine|scheduler-node)"
+      name: "(ingress-service|ops-dashboard|recurring-engine|scheduler-node|buffered-ingestion-consumer)"
     patch: |-
       - op: add
         path: /spec/template/spec/containers/0/env/-

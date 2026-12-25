@@ -1,0 +1,25 @@
+[package]
+name = "buffered-ingestion-consumer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+common-types.workspace = true
+scylla-kit.workspace = true
+telemetry-kit.workspace = true
+ingress-service = { path = "../ingress-service" }
+scheduler-node = { path = "../scheduler-node" }
+tokio.workspace = true
+tokio-util.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+rdkafka.workspace = true
+clap.workspace = true
+chrono.workspace = true
+futures.workspace = true
+
+[dev-dependencies]
+kafka-kit.workspace = true
+redis-kit.workspace = true
+scheduler-coordinator = { path = "../scheduler-coordinator" }

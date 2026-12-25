@@ -27,3 +27,5 @@ chrono = { workspace = true }
 
 [dev-dependencies]
 deferred-forwarder = { path = "../deferred-forwarder" }
+ephemeral-staging-consumer = { path = "../ephemeral-staging-consumer" }
+buffered-ingestion-consumer = { path = "../buffered-ingestion-consumer" }

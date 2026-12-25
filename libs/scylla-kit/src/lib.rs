@@ -100,34 +100,8 @@ pub const SCHEMA_CQL: &[&str] = &[
     )"#,
 ];
 
-/// Ingest path tag stored in `scheduled_jobs.ingest_mode` so the steady-state Loader
-/// can skip Band 3 pushed tasks while still reloading them on crash recovery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum IngestMode {
-    /// Band 3 near-term job actively pushed to a scheduler node's in-memory timing wheel.
-    ActivePush,
-    /// Future job loaded lazily from ScyllaDB by the periodic frontier scanner.
-    ColdScan,
-}
-
-impl IngestMode {
-    /// Returns the uppercase CQL column value (`ACTIVE_PUSH` or `COLD_SCAN`).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ActivePush => "ACTIVE_PUSH",
-            Self::ColdScan => "COLD_SCAN",
-        }
-    }
-
-    /// Parses a stored CQL `ingest_mode` string, defaulting unknown values to `ColdScan`.
-    pub fn from_str_lossy(s: &str) -> Self {
-        match s {
-            "ACTIVE_PUSH" => Self::ActivePush,
-            _ => Self::ColdScan,
-        }
-    }
-}
+/// Re-export canonical `IngestMode` from `common-types` for backwards compatibility.
+pub use common_types::IngestMode;
 
 /// Canonical row stored in `scheduler.scheduled_jobs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]

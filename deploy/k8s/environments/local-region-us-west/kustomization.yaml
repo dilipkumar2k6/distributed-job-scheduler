@@ -6,6 +6,8 @@ resources:
   - ../../infra
   - ../../services/dispatch-worker
   - ../../services/deferred-forwarder
+  - ../../services/ephemeral-staging-consumer
+  - ../../services/buffered-ingestion-consumer
   - ../../services/scheduler-coordinator
   - ../../services/scheduler-node
   - ../../services/envoy-shard-router
@@ -42,14 +44,7 @@ patches:
           topology.kubernetes.io/region: us-west1
   - target:
       kind: Deployment
-      name: ingress-service
-    patch: |-
-      - op: replace
-        path: /spec/template/spec/containers/0/env/0/value
-        value: "us-west1"
-  - target:
-      kind: Deployment
-      name: ops-dashboard
+      name: "(ingress-service|ops-dashboard|ephemeral-staging-consumer|buffered-ingestion-consumer)"
     patch: |-
       - op: replace
         path: /spec/template/spec/containers/0/env/0/value

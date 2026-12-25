@@ -59,6 +59,9 @@ struct FullStackHarness {
     coord: Arc<SchedulerCoordinator>,
     node_a: Arc<SchedulerNode>,
     node_b: Arc<SchedulerNode>,
+    router: Arc<InMemoryTestSchedulerNodeRouter>,
+    eph_cursor: std::sync::atomic::AtomicUsize,
+    buf_cursor: std::sync::atomic::AtomicUsize,
     ingress: Arc<IngressService>,
     recurring: Arc<RecurringEngine>,
     cp: Arc<OpsDashboardService>,
@@ -159,7 +162,7 @@ async fn boot_full_stack(total_shards: u32) -> FullStackHarness {
             kafka.clone(),
             claim_check.clone(),
             xds.clone(),
-            router,
+            router.clone(),
         )
         .with_cancel_hook(Arc::new(move |tenant_id, job_id| {
             redis_for_cancel.mark_cancelled(tenant_id, job_id);
@@ -185,9 +188,53 @@ async fn boot_full_stack(total_shards: u32) -> FullStackHarness {
         coord,
         node_a,
         node_b,
+        router,
+        eph_cursor: std::sync::atomic::AtomicUsize::new(0),
+        buf_cursor: std::sync::atomic::AtomicUsize::new(0),
         ingress,
         recurring,
         cp,
+    }
+}
+
+/// Pumps all newly produced Kafka `jobs.staging.ephemeral` (Band 2) and `jobs.ingress.buffered`
+/// (Bands 3 & 4) records through the real stateless `EphemeralStagingConsumer` and
+/// `BufferedIngestionConsumer` implementations.
+async fn sync_kafka_staging_consumers(h: &FullStackHarness, now_ms: i64) {
+    use buffered_ingestion_consumer::BufferedIngestionConsumer;
+    use common_types::{
+        BufferedIngressRecord, EphemeralStagingMessage, EPHEMERAL_STAGING_TOPIC,
+        INGRESS_BUFFERED_TOPIC,
+    };
+    use ephemeral_staging_consumer::EphemeralStagingConsumer;
+    use std::sync::atomic::Ordering;
+
+    // Drain newly produced Band 2 records from `jobs.staging.ephemeral` -> Scheduler Node RAM.
+    let eph_all = h.kafka.messages_for_topic(EPHEMERAL_STAGING_TOPIC);
+    let eph_start = h.eph_cursor.swap(eph_all.len(), Ordering::AcqRel);
+    if eph_start < eph_all.len() {
+        let msgs: Vec<EphemeralStagingMessage> = eph_all[eph_start..]
+            .iter()
+            .map(|m| serde_json::from_slice(&m.payload).unwrap())
+            .collect();
+        EphemeralStagingConsumer::new(h.router.clone())
+            .process_batch(msgs, now_ms)
+            .await
+            .unwrap();
+    }
+
+    // Drain newly produced Band 3 & 4 records from `jobs.ingress.buffered` -> ScyllaDB (+ Band 3 RAM).
+    let buf_all = h.kafka.messages_for_topic(INGRESS_BUFFERED_TOPIC);
+    let buf_start = h.buf_cursor.swap(buf_all.len(), Ordering::AcqRel);
+    if buf_start < buf_all.len() {
+        let recs: Vec<BufferedIngressRecord> = buf_all[buf_start..]
+            .iter()
+            .map(|m| serde_json::from_slice(&m.payload).unwrap())
+            .collect();
+        BufferedIngestionConsumer::new(h.store.clone(), h.router.clone())
+            .process_batch(recs, now_ms)
+            .await
+            .unwrap();
     }
 }
 
@@ -327,6 +374,9 @@ async fn uc1_four_band_submission_claim_check_clamping_and_dedup() {
     assert_eq!(b1_env.job_id, job_b1);
     assert_eq!(b1_env.priority_tier, PriorityTier::Tier1);
 
+    // Drain Band 2 (`jobs.staging.ephemeral`) and Band 3/4 (`jobs.ingress.buffered`) consumers!
+    sync_kafka_staging_consumers(&h, h.now_ms).await;
+
     // - Band 2 (`job_b2`): Complete ScyllaDB bypass (Section 6.1)!
     //   Claim-Check S3 object + Kafka `jobs.staging.ephemeral` (keyed by virtual_shard_id) + Scheduler RAM wheel
     assert_eq!(h.claim_check.object_count(), 1);
@@ -334,12 +384,14 @@ async fn uc1_four_band_submission_claim_check_clamping_and_dedup() {
     let b2_msgs = h.kafka.messages_for_topic("jobs.staging.ephemeral");
     assert_eq!(b2_msgs.len(), 1);
     assert_eq!(b2_msgs[0].key, results[1].virtual_shard_id.to_string());
-    let b2_env: TaskExecutionEnvelope = serde_json::from_slice(&b2_msgs[0].payload).unwrap();
-    assert_eq!(b2_env.job_id, job_b2);
+    let b2_rec: common_types::EphemeralStagingMessage =
+        serde_json::from_slice(&b2_msgs[0].payload).unwrap();
+    assert_eq!(b2_rec.envelope.job_id, job_b2);
     assert_eq!(
-        b2_env.payload_descriptor.claim_check_uri.as_deref(),
+        b2_rec.envelope.payload_descriptor.claim_check_uri.as_deref(),
         Some(uri.as_str())
     );
+    assert_eq!(h.kafka.messages_for_topic("jobs.ingress.buffered").len(), 2);
 
     // - Band 3 (`job_b3`): ScyllaDB ACTIVE_PUSH + Scheduler RAM wheel
     let b3_row = h.store.get_scheduled_job("acme", job_b3).unwrap();
@@ -386,8 +438,9 @@ async fn uc2_full_execution_lifecycle_and_ops_dashboard_progress() {
     let job_exec_1 = res[0].job_id.as_str();
     assert!(job_exec_1.starts_with("job_"));
     let shard_id = res[0].virtual_shard_id;
+    sync_kafka_staging_consumers(&h, h.now_ms).await;
 
-    // Hop 1 (Ingress -> ScyllaDB + Scheduler RAM + Control Plane):
+    // Hop 1 (Ingress -> Kafka `jobs.ingress.buffered` -> ScyllaDB + Scheduler RAM + Control Plane):
     let scylla_row = h.store.get_scheduled_job("payments", job_exec_1).unwrap();
     assert_eq!(scylla_row.job_status, "SCHEDULED");
     assert_eq!(scylla_row.ingest_mode, IngestMode::ActivePush);
@@ -489,6 +542,7 @@ async fn uc3_four_phase_cancellation_prevents_dispatch_and_ghost_execution() {
         .await
         .unwrap();
     let job_cancel_me = submitted[0].job_id.as_str();
+    sync_kafka_staging_consumers(&h, h.now_ms).await;
 
     // Hop 1 (Pre-Cancel Storage State): ScyllaDB SCHEDULED + Scheduler Node RAM staged
     assert_eq!(h.store.get_scheduled_job("acme", job_cancel_me).unwrap().job_status, "SCHEDULED");
@@ -563,6 +617,7 @@ async fn uc4_recurring_cron_baton_projection_and_pause() {
     assert_eq!(sched.runs_projected, 1);
     assert_eq!(first_proj.len(), 1);
     let first_fire_ts = h.now_ms + 15_000;
+    sync_kafka_staging_consumers(&h, h.now_ms).await;
 
     // Hop 1: Verify first recurring child persisted in ScyllaDB (`is_recurring=true`) & staged in RAM
     let first_row = h.store.get_scheduled_job("billing", &first_proj[0].job_id).unwrap();
@@ -595,6 +650,7 @@ async fn uc4_recurring_cron_baton_projection_and_pause() {
         .unwrap();
     assert_eq!(second_proj.len(), 1);
     assert!(!second_proj[0].deduplicated);
+    sync_kafka_staging_consumers(&h, first_fire_ts + 500).await;
     assert!(h.store.get_scheduled_job("billing", &second_proj[0].job_id).is_some());
     assert_eq!(h.store.job_count(), 2);
 
@@ -806,6 +862,7 @@ async fn uc6_chaos_failover_auto_reroutes_ingress_via_delta_xds() {
         .await
         .unwrap();
     assert_eq!(res[0].job_id, target_job_id);
+    sync_kafka_staging_consumers(&h, h.now_ms).await;
 
     // Hop 2: Verify persisted in ScyllaDB & staged exclusively in Node B RAM (0 in dead Node A RAM)
     assert!(h.store.get_scheduled_job("acme", &target_job_id).is_some());
@@ -1038,6 +1095,7 @@ async fn uc9_recurring_overlap_skip_replace_and_self_healing_reconciliation() {
         )
         .await
         .unwrap();
+    sync_kafka_staging_consumers(&h, h.now_ms).await;
     let replaced = h
         .recurring
         .handle_baton(
@@ -1050,6 +1108,7 @@ async fn uc9_recurring_overlap_skip_replace_and_self_healing_reconciliation() {
         .await
         .unwrap();
     assert_eq!(replaced.len(), 1);
+    sync_kafka_staging_consumers(&h, h.now_ms + 15_100).await;
     // Old child must be tombstoned in Redis AND marked CANCELLED in ScyllaDB!
     assert_eq!(
         h.redis
@@ -1364,6 +1423,7 @@ async fn uc13_p0_p1_xds_sync_band4_sweep_and_recurring_restart_hydration() {
         100,
         100,
     );
+    sync_kafka_staging_consumers(&h, h.now_ms).await;
     // Sync leases from ScyllaDB at T+0 (Band 4 job is still 40m out, outside 30m window -> 0 staged)
     let synced_shards = fresh_node
         .sync_owned_shards_from_store(h.now_ms, 1_800_000)

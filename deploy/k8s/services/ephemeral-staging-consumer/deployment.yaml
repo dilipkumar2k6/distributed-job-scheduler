@@ -1,0 +1,58 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ephemeral-staging-consumer
+  namespace: scheduler
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: ephemeral-staging-consumer
+  template:
+    metadata:
+      labels:
+        app: ephemeral-staging-consumer
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9098"
+    spec:
+      # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
+      nodeSelector:
+        scheduler.io/jurisdiction: "__JURISDICTION__"
+        topology.kubernetes.io/region: "__REGION__"
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: ephemeral-staging-consumer
+      containers:
+        - name: ephemeral-staging-consumer
+          image: ephemeral-staging-consumer:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: LOCAL_REGION
+              value: "__REGION__" # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
+            - name: KAFKA_REALTIME_BROKERS
+              value: "kafka-realtime-headless:9092"
+            - name: ENVOY_XDS_ROUTER_URL
+              value: "http://envoy-shard-router:15001"
+            - name: METRICS_ADDR
+              value: "0.0.0.0:9098"
+          ports:
+            - containerPort: 9098
+              name: metrics
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9098
+            initialDelaySeconds: 5
+            periodSeconds: 10

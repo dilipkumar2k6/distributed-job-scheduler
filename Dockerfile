@@ -31,6 +31,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release \
       --bin dispatch-worker \
       --bin deferred-forwarder \
+      --bin ephemeral-staging-consumer \
+      --bin buffered-ingestion-consumer \
       --bin scheduler-coordinator \
       --bin scheduler-node \
       --bin ingress-service \
@@ -41,6 +43,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     mkdir -p /out && \
     cp /workspace/target/release/dispatch-worker \
        /workspace/target/release/deferred-forwarder \
+       /workspace/target/release/ephemeral-staging-consumer \
+       /workspace/target/release/buffered-ingestion-consumer \
        /workspace/target/release/scheduler-coordinator \
        /workspace/target/release/scheduler-node \
        /workspace/target/release/ingress-service \
@@ -62,6 +66,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=build-release /out/deferred-forwarder /usr/local/bin/deferred-forwarder
 EXPOSE 9092
 ENTRYPOINT ["/usr/local/bin/deferred-forwarder"]
+
+# Runtime image: ephemeral-staging-consumer
+FROM debian:bookworm-slim AS ephemeral-staging-consumer
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
+COPY --from=build-release /out/ephemeral-staging-consumer /usr/local/bin/ephemeral-staging-consumer
+EXPOSE 9098
+ENTRYPOINT ["/usr/local/bin/ephemeral-staging-consumer"]
+
+# Runtime image: buffered-ingestion-consumer
+FROM debian:bookworm-slim AS buffered-ingestion-consumer
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
+COPY --from=build-release /out/buffered-ingestion-consumer /usr/local/bin/buffered-ingestion-consumer
+EXPOSE 9099
+ENTRYPOINT ["/usr/local/bin/buffered-ingestion-consumer"]
 
 # Runtime image: scheduler-coordinator
 FROM debian:bookworm-slim AS scheduler-coordinator

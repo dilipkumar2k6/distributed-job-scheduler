@@ -20,6 +20,8 @@ A multi-AZ, multi-region **Distributed Job Scheduler** written in Rust and deplo
 | **`scheduler-node`** | `:50051` *(gRPC)* | `:9093` | 64-byte cache-aligned Hierarchical Timing Wheel (`10ms`/`1s`/`1m`), Band 4 loader, `< 2s` crash recovery, WFQ shaper, and `1.5s` watchdog. |
 | **`dispatch-worker`** | — | `:9091` | Rack-aware Kafka consumer, anti-OOM pause/resume, per-tenant semaphore & circuit breaker, Redis Lua fencing, and HTTP/gRPC execution. |
 | **`deferred-forwarder`** | — | `:9092` | Enforces `.deferred` backoff delays and breaks infinite retry loops (`max_defer_hops`) into DLQ. |
+| **`ephemeral-staging-consumer`** | — | `:9098` | Stateless Band 2 (`1s < Δt <= 10s`) Kafka consumer (`jobs.staging.ephemeral` → Envoy Delta-xDS `StageTaskBatch`, zero ScyllaDB writes). |
+| **`buffered-ingestion-consumer`** | — | `:9099` | Stateless Band 3/4 Kafka consumer (`jobs.ingress.buffered` → ScyllaDB `scheduled_jobs` + Band 3 Envoy Delta-xDS `StageTaskBatch`). |
 | **`recurring-engine`** | `:50053` *(gRPC)* | `:9096` | 5-field cron & interval engine (`RecurringScheduleService`), server-side `UUIDv5` projection, `Skip`/`Replace`/`Queue` overlap policies, and self-healing reconciliation. |
 
 ---
@@ -34,7 +36,7 @@ A multi-AZ, multi-region **Distributed Job Scheduler** written in Rust and deplo
 docker build --target test --progress=plain .
 ```
 
-This compiles all **16 workspace packages** (including `libs/proto-gen` generated from `proto/`) and runs every unit test plus all **12 deterministic in-process integration suites** (`services/ops-dashboard/tests/in_process_integration_test.rs`: 4-band routing, Claim-Check, 4-phase cancellation, recurring cron & self-healing, DLQ replay, chaos failover, WFQ fairness, HLC clock skew, US/EU data sovereignty, and P0/P1 restart hydration).
+This compiles all **18 workspace packages** (including `libs/proto-gen` generated from `proto/`) and runs every unit test plus all **12 deterministic in-process integration suites** (`services/ops-dashboard/tests/in_process_integration_test.rs`: 4-band routing, Claim-Check, 4-phase cancellation, recurring cron & self-healing, DLQ replay, chaos failover, WFQ fairness, HLC clock skew, US/EU data sovereignty, and P0/P1 restart hydration).
 
 ### 2. Deploy the Full 5-Region Sovereign Kubernetes Cluster (`kind`)
 
@@ -122,10 +124,10 @@ kubectl config use-context kind-scheduler-sovereign-5region
 kubectl get nodes -L scheduler.io/jurisdiction,topology.kubernetes.io/region
 ```
 
-### 2. Build & Load All 7 Microservice Images into `kind`
+### 2. Build & Load All 9 Microservice Images into `kind`
 
 ```bash
-for svc in dispatch-worker deferred-forwarder scheduler-coordinator scheduler-node ingress-service recurring-engine ops-dashboard; do
+for svc in dispatch-worker deferred-forwarder ephemeral-staging-consumer buffered-ingestion-consumer scheduler-coordinator scheduler-node ingress-service recurring-engine ops-dashboard; do
   docker build --target "$svc" -t "${svc}:local" .
   kind load docker-image "${svc}:local" --name scheduler-sovereign-5region
 done
@@ -133,7 +135,7 @@ done
 
 ### 3. Deploy All 5 Regions & Sovereign Envoy Geo-LB
 
-> **Laptop sizing note**: The 5 `local-region-*` overlays automatically include [`deploy/k8s/environments/local-dev-sizing/kustomization.yaml`](deploy/k8s/environments/local-dev-sizing/kustomization.yaml) so all 5 sovereign regions (including 3-AZ `etcd` Raft, 3-AZ Redis Clusters, ScyllaDB, dual Kafka, MinIO, Envoy Delta-xDS, and all 7 Rust services) fit inside a ~12 GB laptop VM while production base manifests under `deploy/k8s/infra/` and `deploy/k8s/services/` keep full 3-AZ production sizing.
+> **Laptop sizing note**: The 5 `local-region-*` overlays automatically include [`deploy/k8s/environments/local-dev-sizing/kustomization.yaml`](deploy/k8s/environments/local-dev-sizing/kustomization.yaml) so all 5 sovereign regions (including 3-AZ `etcd` Raft, 3-AZ Redis Clusters, ScyllaDB, dual Kafka, MinIO, Envoy Delta-xDS, and all 9 Rust services) fit inside a ~12 GB laptop VM while production base manifests under `deploy/k8s/infra/` and `deploy/k8s/services/` keep full 3-AZ production sizing.
 
 ```bash
 for env in local-region-us-east local-region-us-central local-region-us-west local-region-eu-west local-region-eu-east; do
@@ -189,8 +191,9 @@ kind delete cluster --name scheduler-sovereign-5region
 *(Optional)* Also remove locally built `:local` images and Docker build cache to reclaim disk space:
 
 ```bash
-docker rmi -f dispatch-worker:local deferred-forwarder:local scheduler-coordinator:local \
-  scheduler-node:local ingress-service:local recurring-engine:local ops-dashboard:local sovereign-e2e:local
+docker rmi -f dispatch-worker:local deferred-forwarder:local ephemeral-staging-consumer:local \
+  buffered-ingestion-consumer:local scheduler-coordinator:local scheduler-node:local \
+  ingress-service:local recurring-engine:local ops-dashboard:local sovereign-e2e:local
 docker builder prune -f
 ```
 
@@ -228,12 +231,14 @@ Optional CLI / env flags on `sovereign-e2e`:
 
 ## Autoscaling (`autoscaling/v2` HPA & KEDA)
 
-Every regional deployment includes **10 HPAs** (plus **1 HPA** on `envoy-geo-lb`). See [docs/HPA_AUTOSCALING_GUIDE.md](docs/HPA_AUTOSCALING_GUIDE.md) for details.
+Every regional deployment includes **12 HPAs** (plus **1 HPA** on `envoy-geo-lb`). See [docs/HPA_AUTOSCALING_GUIDE.md](docs/HPA_AUTOSCALING_GUIDE.md) for details.
 
 | Service | Replicas (Min → Max) | Primary Signal | Key Guardrail |
 | :--- | :---: | :--- | :--- |
 | **`envoy-geo-lb`** | `2 → 12` | CPU `60%` | Fast scale-up (`100%/60s`) |
 | **`ingress-service`** | `3 → 30` | CPU `60%`, RAM `75%` | Fast scale-up (`100%/60s`) |
+| **`ephemeral-staging-consumer`** | `3 → 30` | CPU `60%` | Stateless Band 2 consumer (`jobs.staging.ephemeral`) |
+| **`buffered-ingestion-consumer`** | `3 → 30` | CPU `60%` | Stateless Band 3/4 consumer (`jobs.ingress.buffered`) |
 | **`scheduler-node`** | `3 → 30` | CPU `65%`, RAM `75%` | Slow scale-down (`10%/120s`) to limit shard churn |
 | **`dispatch-worker`** *(Tier 0/1/2)* | `max <= P` | CPU/RAM or Kafka lag (KEDA) | Capped at partition count `P`; Tier 0 keeps `N+1` headroom |
 | **`deferred-forwarder`** *(Tier 0/1/2)* | `max <= P` | CPU/RAM | Scales independently during downstream outage storms |

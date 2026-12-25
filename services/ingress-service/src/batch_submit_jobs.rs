@@ -9,11 +9,10 @@ use crate::ingress_models::{HorizonBand, SubmitJobItem, SubmitJobResult};
 use crate::ingress_service::IngressService;
 use anyhow::{anyhow, Result};
 use common_types::{
-    DataResidency, JobLifecycleState, LifecycleEvent, PayloadDescriptor, PriorityTier,
-    TaskExecutionEnvelope, INLINE_PAYLOAD_MAX_BYTES,
+    BufferedIngressRecord, DataResidency, EphemeralStagingMessage, IngestMode, JobLifecycleState,
+    LifecycleEvent, PayloadDescriptor, PriorityTier, TaskExecutionEnvelope,
+    EPHEMERAL_STAGING_TOPIC, INGRESS_BUFFERED_TOPIC, INLINE_PAYLOAD_MAX_BYTES,
 };
-use scheduler_node::feeders::{StageTaskBatchRequest, StageTaskItem};
-use scylla_kit::{IngestMode, ScheduledJobRow};
 use std::collections::HashMap;
 
 impl IngressService {
@@ -45,8 +44,6 @@ impl IngressService {
         now_ms: i64,
     ) -> Result<Vec<SubmitJobResult>> {
         let mut results = Vec::with_capacity(items.len());
-        // Group Band 2/3 pushes by `(virtual_shard_id)` for batched staging RPCs
-        let mut pending_pushes: HashMap<u32, Vec<StageTaskItem>> = HashMap::new();
 
         for item in items {
             // Hard Data Sovereignty Fence: validate residency BEFORE any Redis, S3, ScyllaDB, or
@@ -187,64 +184,65 @@ impl IngressService {
                 }
                 HorizonBand::Band2NearFuture => {
                     // Band 2 (1s < Δt <= 10s): Complete ScyllaDB bypass (Section 6.1)!
-                    // Persist durably onto Kafka `jobs.staging.ephemeral` (partitioned by
-                    // `virtual_shard_id` for Now()-10s crash replay) AND stage into Scheduler Node RAM.
-                    let payload = serde_json::to_vec(&envelope)?;
+                    // Produce durably onto Kafka `jobs.staging.ephemeral` (kafka-realtime,
+                    // partitioned by `virtual_shard_id`). Stateless `EphemeralStagingConsumer`
+                    // pods consume this topic and push via `StageTaskBatch` through Envoy xDS,
+                    // committing offsets only after `OK`.
+                    let record = EphemeralStagingMessage {
+                        virtual_shard_id,
+                        is_recurring: item.is_recurring,
+                        envelope: envelope.clone(),
+                    };
+                    let payload = serde_json::to_vec(&record)?;
                     let headers = HashMap::new();
                     let shard_key = virtual_shard_id.to_string();
                     self.producer
-                        .send("jobs.staging.ephemeral", &shard_key, &payload, &headers)
+                        .send(EPHEMERAL_STAGING_TOPIC, &shard_key, &payload, &headers)
                         .await?;
-                    pending_pushes
-                        .entry(virtual_shard_id)
-                        .or_default()
-                        .push(StageTaskItem {
-                            is_recurring: item.is_recurring,
-                            envelope: envelope.clone(),
-                        });
                 }
                 HorizonBand::Band3ShortFuture => {
-                    // Band 3 (10s < Δt <= 30m): Durable ScyllaDB write (ACTIVE_PUSH) + staged push to Scheduler Node
-                    let row = ScheduledJobRow {
-                        tenant_id: item.tenant_id.clone(),
-                        time_bucket: ScheduledJobRow::time_bucket_for_ms(item.scheduled_epoch_ms),
-                        virtual_shard_id: virtual_shard_id as i32,
-                        scheduled_time: item.scheduled_epoch_ms,
-                        job_id: job_id.clone(),
-                        idempotency_key: item.idempotency_key.clone(),
-                        priority_tier: assigned_tier,
+                    // Band 3 (10s < Δt <= 30m): Decoupled spike-buffered ingestion via Kafka
+                    // `jobs.ingress.buffered` (kafka-bulk). Stateless `BufferedIngestionConsumer`
+                    // pods persist `scheduled_jobs` (`ACTIVE_PUSH`) to ScyllaDB and push into
+                    // the owning `scheduler-node` via Envoy xDS `StageTaskBatch`.
+                    let record = BufferedIngressRecord {
+                        virtual_shard_id,
                         ingest_mode: IngestMode::ActivePush,
-                        job_status: "SCHEDULED".to_string(),
                         is_recurring: item.is_recurring,
                         envelope: envelope.clone(),
                     };
-                    self.store.upsert_scheduled_job(row).await?;
-                    // Group Band 3 tasks by virtual shard so we flush one batched `StageTaskBatch`
-                    // RPC per shard owner at the end of the loop instead of N single-task RPCs.
-                    pending_pushes
-                        .entry(virtual_shard_id)
-                        .or_default()
-                        .push(StageTaskItem {
-                            is_recurring: item.is_recurring,
-                            envelope: envelope.clone(),
-                        });
+                    let payload = serde_json::to_vec(&record)?;
+                    let partition_key = format!("{}:{}", item.tenant_id, job_id);
+                    self.producer
+                        .send(
+                            INGRESS_BUFFERED_TOPIC,
+                            &partition_key,
+                            &payload,
+                            &HashMap::new(),
+                        )
+                        .await?;
                 }
                 HorizonBand::Band4FarFuture => {
-                    // Band 4: Durable ScyllaDB write (COLD_SCAN) only — zero Scheduler Node RAM pressure
-                    let row = ScheduledJobRow {
-                        tenant_id: item.tenant_id.clone(),
-                        time_bucket: ScheduledJobRow::time_bucket_for_ms(item.scheduled_epoch_ms),
-                        virtual_shard_id: virtual_shard_id as i32,
-                        scheduled_time: item.scheduled_epoch_ms,
-                        job_id: job_id.clone(),
-                        idempotency_key: item.idempotency_key.clone(),
-                        priority_tier: assigned_tier,
+                    // Band 4 (Δt > 30m): Decoupled spike-buffered ingestion via Kafka
+                    // `jobs.ingress.buffered` (`COLD_SCAN`). `BufferedIngestionConsumer` persists
+                    // durably to ScyllaDB NVMe only (zero Scheduler Node RAM pressure until the
+                    // Band 4 Frontier Loader pulls it at T - 30m).
+                    let record = BufferedIngressRecord {
+                        virtual_shard_id,
                         ingest_mode: IngestMode::ColdScan,
-                        job_status: "SCHEDULED".to_string(),
                         is_recurring: item.is_recurring,
                         envelope: envelope.clone(),
                     };
-                    self.store.upsert_scheduled_job(row).await?;
+                    let payload = serde_json::to_vec(&record)?;
+                    let partition_key = format!("{}:{}", item.tenant_id, job_id);
+                    self.producer
+                        .send(
+                            INGRESS_BUFFERED_TOPIC,
+                            &partition_key,
+                            &payload,
+                            &HashMap::new(),
+                        )
+                        .await?;
                 }
             }
 
@@ -277,22 +275,6 @@ impl IngressService {
                 deduplicated: false,
                 claim_check_uri,
             });
-        }
-
-        // Flush batched Band 2/3 pushes via the Shard-Aware Smart Load Balancer (Envoy xDS):
-        // `batch_submit_jobs` is completely blind to `scheduler-node` pod hostnames/IPs—it passes
-        // only `virtual_shard_id`, and `SchedulerNodeRouter` / Envoy routes to the live shard owner.
-        for (shard_id, tasks) in pending_pushes {
-            self.router
-                .stage_batch(
-                    StageTaskBatchRequest {
-                        virtual_shard_id: shard_id,
-                        fencing_token: 0,
-                        tasks,
-                    },
-                    now_ms,
-                )
-                .await?;
         }
 
         Ok(results)
@@ -414,5 +396,54 @@ mod tests {
             err.to_string().contains("SOVEREIGNTY_VIOLATION"),
             "EU tenant must not be able to downgrade its residency to Global via public API"
         );
+    }
+
+    #[tokio::test]
+    async fn four_band_kafka_decoupled_ingress_produces_expected_topic_records() {
+        let store = Arc::new(InMemoryTestShardStore::new());
+        let kafka = Arc::new(InMemoryTestDispatchProducer::new());
+        let router = Arc::new(InMemoryTestSchedulerNodeRouter::new());
+        let ingress = IngressService::new(
+            16,
+            store.clone(),
+            Arc::new(InMemoryTestLeaseStore::new()),
+            kafka.clone(),
+            Arc::new(InMemoryTestClaimCheckStore::new()),
+            XdsControlPlane::new(),
+            router,
+        );
+
+        let now_ms = 1_700_000_000_000;
+        let batch = vec![
+            mk_item(None, "b2-idem", now_ms + 5_000),      // Band 2 -> jobs.staging.ephemeral
+            mk_item(None, "b3-idem", now_ms + 120_000),    // Band 3 -> jobs.ingress.buffered (ACTIVE_PUSH)
+            mk_item(None, "b4-idem", now_ms + 3_600_000),  // Band 4 -> jobs.ingress.buffered (COLD_SCAN)
+        ];
+        let res = ingress.submit_public_batch(batch, now_ms).await.unwrap();
+        assert_eq!(res.len(), 3);
+
+        // Verify zero synchronous ScyllaDB writes on the ingress hot path:
+        // Band 2 went to `jobs.staging.ephemeral`, Band 3 & 4 went to `jobs.ingress.buffered`.
+        assert!(store.get_scheduled_job("acme", &res[0].job_id).is_none());
+        assert!(store.get_scheduled_job("acme", &res[1].job_id).is_none());
+        assert!(store.get_scheduled_job("acme", &res[2].job_id).is_none());
+
+        let eph_raw = kafka.messages_for_topic(EPHEMERAL_STAGING_TOPIC);
+        let buf_raw = kafka.messages_for_topic(INGRESS_BUFFERED_TOPIC);
+        assert_eq!(eph_raw.len(), 1);
+        assert_eq!(buf_raw.len(), 2);
+
+        let eph_msg: EphemeralStagingMessage = serde_json::from_slice(&eph_raw[0].payload).unwrap();
+        assert_eq!(eph_msg.envelope.job_id, res[0].job_id);
+        assert_eq!(eph_msg.virtual_shard_id, res[0].virtual_shard_id);
+
+        let buf_recs: Vec<BufferedIngressRecord> = buf_raw
+            .iter()
+            .map(|m| serde_json::from_slice(&m.payload).unwrap())
+            .collect();
+        assert_eq!(buf_recs[0].envelope.job_id, res[1].job_id);
+        assert_eq!(buf_recs[0].ingest_mode, IngestMode::ActivePush);
+        assert_eq!(buf_recs[1].envelope.job_id, res[2].job_id);
+        assert_eq!(buf_recs[1].ingest_mode, IngestMode::ColdScan);
     }
 }

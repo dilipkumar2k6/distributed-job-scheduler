@@ -23,9 +23,63 @@ pub const HEADER_ERROR_FINGERPRINT: &str = "x-error-fingerprint";
 pub const HEADER_SHARD_FENCING_TOKEN: &str = "x-shard-fencing-token";
 /// Kafka topic carrying recurring-job projection events for next-occurrence materialization.
 pub const RECURRING_PROJECT_TOPIC: &str = "jobs.recurring.project";
+/// Canonical Kafka topic for Band 2 (`1s < Δt <= 10s`) ephemeral staging on `kafka-realtime`.
+pub const EPHEMERAL_STAGING_TOPIC: &str = "jobs.staging.ephemeral";
+/// Canonical Kafka topic for Band 3/4 buffered ingestion on `kafka-bulk`.
+pub const INGRESS_BUFFERED_TOPIC: &str = "jobs.ingress.buffered";
 
 /// Inline payload threshold (2 KB): payloads larger than this use S3/GCS Claim-Check.
 pub const INLINE_PAYLOAD_MAX_BYTES: usize = 2048;
+
+/// Ingest path tag stored in `scheduled_jobs.ingest_mode` so the steady-state Loader
+/// can skip Band 3 pushed tasks while still reloading them on crash recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum IngestMode {
+    /// Band 3 near-term job actively pushed to a scheduler node's in-memory timing wheel.
+    ActivePush,
+    /// Future job loaded lazily from ScyllaDB by the periodic frontier scanner.
+    ColdScan,
+}
+
+impl IngestMode {
+    /// Returns the uppercase CQL column value (`ACTIVE_PUSH` or `COLD_SCAN`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ActivePush => "ACTIVE_PUSH",
+            Self::ColdScan => "COLD_SCAN",
+        }
+    }
+
+    /// Parses a stored CQL `ingest_mode` string, defaulting unknown values to `ColdScan`.
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "ACTIVE_PUSH" => Self::ActivePush,
+            _ => Self::ColdScan,
+        }
+    }
+}
+
+/// Wire record produced by `ingress-service` onto `jobs.staging.ephemeral` (Band 2,
+/// `kafka-realtime`, partitioned by `virtual_shard_id`) and consumed by
+/// `services/ephemeral-staging-consumer`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EphemeralStagingMessage {
+    pub virtual_shard_id: u32,
+    pub is_recurring: bool,
+    pub envelope: TaskExecutionEnvelope,
+}
+
+/// Wire record produced by `ingress-service` onto `jobs.ingress.buffered` (Bands 3 & 4,
+/// `kafka-bulk`, keyed by `tenant_id:job_id`) and consumed by
+/// `services/buffered-ingestion-consumer`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BufferedIngressRecord {
+    pub virtual_shard_id: u32,
+    pub ingest_mode: IngestMode,
+    pub is_recurring: bool,
+    pub envelope: TaskExecutionEnvelope,
+}
 
 /// Priority isolation tier (per-job, never per-tenant).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
