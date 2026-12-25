@@ -9,7 +9,7 @@ use proto_gen::{
     tier_to_proto,
 };
 
-pub fn schedule_to_proto(s: &RecurringSchedule) -> pb::RecurringScheduleProto {
+pub fn schedule_to_proto(s: &RecurringSchedule) -> pb::RecurringSchedule {
     let overlap = match s.overlap_policy {
         OverlapPolicy::Skip => "SKIP",
         OverlapPolicy::Queue => "QUEUE",
@@ -26,7 +26,7 @@ pub fn schedule_to_proto(s: &RecurringSchedule) -> pb::RecurringScheduleProto {
         ScheduleStatus::Cancelled => "CANCELLED",
         ScheduleStatus::Completed => "COMPLETED",
     };
-    pb::RecurringScheduleProto {
+    pb::RecurringSchedule {
         schedule_id: s.schedule_id.clone(),
         tenant_id: s.tenant_id.clone(),
         schedule_expr: s.schedule_expr.clone(),
@@ -45,7 +45,7 @@ pub fn schedule_to_proto(s: &RecurringSchedule) -> pb::RecurringScheduleProto {
     }
 }
 
-pub fn schedule_from_proto(p: pb::RecurringScheduleProto) -> RecurringSchedule {
+pub fn schedule_from_proto(p: pb::RecurringSchedule) -> RecurringSchedule {
     let overlap_policy = match p.overlap_policy.as_str() {
         "QUEUE" => OverlapPolicy::Queue,
         "REPLACE" => OverlapPolicy::Replace,

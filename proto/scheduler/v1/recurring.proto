@@ -15,7 +15,7 @@ service RecurringScheduleService {
   rpc HandleBaton(HandleBatonRequest) returns (HandleBatonResponse);
 }
 
-message RecurringScheduleProto {
+message RecurringSchedule {
   string schedule_id = 1;
   string tenant_id = 2;
   string schedule_expr = 3;
@@ -36,15 +36,15 @@ message RecurringScheduleProto {
 message ListSchedulesRequest {}
 
 message ListSchedulesResponse {
-  repeated RecurringScheduleProto schedules = 1;
+  repeated RecurringSchedule schedules = 1;
 }
 
 message CreateScheduleRequest {
-  RecurringScheduleProto schedule = 1;
+  RecurringSchedule schedule = 1;
 }
 
 message CreateScheduleResponse {
-  RecurringScheduleProto schedule = 1;
+  RecurringSchedule schedule = 1;
   repeated SubmitJobResult projected = 2;
 }
 
@@ -53,7 +53,7 @@ message ScheduleIdRequest {
 }
 
 message ScheduleMutationResponse {
-  RecurringScheduleProto schedule = 1;
+  RecurringSchedule schedule = 1;
 }
 
 message HandleBatonRequest {

@@ -10,7 +10,7 @@ service XdsInspectionService {
 
 message GetXdsSnapshotRequest {}
 
-message ShardRouteProto {
+message ShardRoute {
   uint32 virtual_shard_id = 1;
   string owner_node_id = 2;
   string owner_endpoint = 3;
@@ -19,7 +19,7 @@ message ShardRouteProto {
 
 message GetXdsSnapshotResponse {
   uint64 version = 1;
-  repeated ShardRouteProto routes = 2;
+  repeated ShardRoute routes = 2;
 }
 
 message RecordXdsAckRequest {

@@ -17,7 +17,7 @@ pub async fn handle(
     let routes = snap
         .routes
         .into_iter()
-        .map(|(shard_id, r)| pb::ShardRouteProto {
+        .map(|(shard_id, r)| pb::ShardRoute {
             virtual_shard_id: shard_id,
             owner_node_id: r.owner_node_id,
             owner_endpoint: r.grpc_endpoint,

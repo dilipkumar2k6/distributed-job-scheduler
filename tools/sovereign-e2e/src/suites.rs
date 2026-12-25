@@ -429,7 +429,7 @@ pub async fn e2e_5_recurring_engine_uuidv5_and_persistence(ctx: &E2eContext) -> 
         RecurringScheduleServiceClient::connect(region.recurring_engine_url.clone()).await?;
     let created = rec_client
         .create_schedule(pb::CreateScheduleRequest {
-            schedule: Some(pb::RecurringScheduleProto {
+            schedule: Some(pb::RecurringSchedule {
                 schedule_id: sched_id.clone(),
                 tenant_id: "eu-cron".to_string(),
                 schedule_expr: "every:60s".to_string(),
