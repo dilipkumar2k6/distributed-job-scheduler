@@ -5,12 +5,14 @@ edition.workspace = true
 
 [dependencies]
 common-types.workspace = true
+proto-gen.workspace = true
 kafka-kit.workspace = true
 redis-kit.workspace = true
 config-kit.workspace = true
 telemetry-kit.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tonic.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

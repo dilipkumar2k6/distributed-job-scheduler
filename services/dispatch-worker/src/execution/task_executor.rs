@@ -6,6 +6,7 @@
 
 use crate::execution::adapters::{ExecutionAdapter, ExecutionOutcome};
 use crate::execution::claim_check::PayloadResolver;
+use crate::execution::lease_reaper::LeaseReaper;
 use crate::isolation::circuit_breaker::TenantCircuitBreaker;
 use crate::isolation::tenant_semaphore::ConcurrencyPermit;
 use common_types::{
@@ -14,6 +15,9 @@ use common_types::{
     HEADER_DELIVER_AFTER_MS, HEADER_ERROR_FINGERPRINT,
 };
 use kafka_kit::producer::DispatchProducer;
+use proto_gen::scheduler::v1 as pb;
+use proto_gen::scheduler::v1::job_scheduler_service_client::JobSchedulerServiceClient;
+use proto_gen::{retry_to_proto, target_to_proto, tier_to_proto};
 use redis_kit::{FinalizeOutcome, LeaseStore, PreflightOutcome};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,7 +46,7 @@ pub struct TaskExecutor {
     pub circuit_breaker: TenantCircuitBreaker,
     pub metrics: Arc<WorkerMetrics>,
     pub ingress_resubmit_url: Option<String>,
-    http_client: reqwest::Client,
+    pub lease_reaper: Option<LeaseReaper>,
 }
 
 impl TaskExecutor {
@@ -71,8 +75,14 @@ impl TaskExecutor {
             circuit_breaker,
             metrics,
             ingress_resubmit_url,
-            http_client: reqwest::Client::new(),
+            lease_reaper: None,
         }
+    }
+
+    /// Attaches an active [`LeaseReaper`] to track acquired leases and recover silent expiries.
+    pub fn with_lease_reaper(mut self, reaper: LeaseReaper) -> Self {
+        self.lease_reaper = Some(reaper);
+        self
     }
 
     /// Executes a single admitted task end-to-end (holding its `ConcurrencyPermit` until done).
@@ -156,14 +166,17 @@ impl TaskExecutor {
             }
         };
 
-        // 2. Spawn 1.5s CAS heartbeat task; if lease is lost (zombie), immediately cancel execution!
-        // Child token propagates both pod-level SIGTERM and per-task lease-loss cancellation
-        // into the running adapter without cancelling sibling tasks.
+        // 2. Register with LeaseReaper (if wired) and spawn 1.5s CAS heartbeat renewal task.
+        // If the lease is lost (zombie), immediately cancel execution via the child token.
+        if let Some(ref reaper) = self.lease_reaper {
+            reaper.track(env.clone(), fencing_token, now_epoch_ms() + LEASE_TTL_MS as i64);
+        }
         let exec_cancel = shutdown_cancel.child_token();
         let hb_cancel = exec_cancel.clone();
         let hb_done = CancellationToken::new();
         let hb_stop = hb_done.clone();
         let hb_store = self.lease_store.clone();
+        let hb_reaper = self.lease_reaper.clone();
         let hb_tenant = env.tenant_id.clone();
         let hb_job = env.job_id.clone();
         let hb_worker = self.worker_id.clone();
@@ -181,7 +194,11 @@ impl TaskExecutor {
                         // Redis Lua CAS verifies `(worker_id, fencing_token)` still own the lease
                         // before extending TTL; a false result means another worker took over.
                         match hb_store.renew_lease_cas(&hb_tenant, &hb_job, &hb_worker, fencing_token, LEASE_TTL_MS).await {
-                            Ok(true) => {}
+                            Ok(true) => {
+                                if let Some(ref reaper) = hb_reaper {
+                                    reaper.renew(&hb_job, now_epoch_ms() + LEASE_TTL_MS as i64);
+                                }
+                            }
                             Ok(false) => {
                                 warn!(job_id = %hb_job, token = fencing_token, "CAS heartbeat rejected — cancelling zombie execution");
                                 hb_metrics.lease_fencing_rejections_total.with_label_values(&[tier_slug]).inc();
@@ -202,9 +219,12 @@ impl TaskExecutor {
         let payload = match self.payload_resolver.resolve(&env.payload_descriptor).await {
             Ok(p) => p,
             Err(e) => {
-                // On claim-check resolution failure, stop heartbeats and dead-letter the task.
+                // On claim-check resolution failure, stop heartbeats, untrack lease, and dead-letter.
                 hb_done.cancel();
                 let _ = hb_handle.await;
+                if let Some(ref reaper) = self.lease_reaper {
+                    reaper.untrack(&env.job_id);
+                }
                 let fp = compute_error_fingerprint("CLAIM_CHECK_ERROR", &e.to_string());
                 self.route_to_dlq(&env, fencing_token, &fp, &e.to_string())
                     .await;
@@ -215,9 +235,12 @@ impl TaskExecutor {
         // 4. Invoke pluggable execution adapter
         let outcome = self.adapter.execute(&env, payload, exec_cancel.clone()).await;
 
-        // Stop background heartbeat task now that adapter execution has finished.
+        // Stop background heartbeat task and untrack lease now that execution finished.
         hb_done.cancel();
         let _ = hb_handle.await;
+        if let Some(ref reaper) = self.lease_reaper {
+            reaper.untrack(&env.job_id);
+        }
 
         // 5. Handle outcome + zombie-safe Redis finalization (zero ScyllaDB writes)
         match outcome {
@@ -296,10 +319,11 @@ impl TaskExecutor {
                         )
                         .await;
                     } else if let Some(ref url) = self.ingress_resubmit_url {
-                        // Re-submit long backoffs (>10s) to Ingress/ScyllaDB, falling back to .deferred on error.
+                        // Re-submit long backoffs (>10s) to `ingress-service` via pure `tonic` gRPC
+                        // `BatchSubmitJobs`, falling back to `.deferred` if ingress is unreachable.
                         env.scheduled_epoch_ms = now_epoch_ms() + backoff_ms as i64;
-                        if let Err(e) = self.http_client.post(url).json(&env).send().await {
-                            warn!(job_id = %env.job_id, error = %e, "BatchSubmitJobs retry failed; falling back to .deferred");
+                        if let Err(e) = self.resubmit_via_grpc(url, &env).await {
+                            warn!(job_id = %env.job_id, error = %e, "gRPC BatchSubmitJobs retry failed; falling back to .deferred");
                             self.deflect_to_deferred(
                                 &env,
                                 defer_count + 1,
@@ -317,6 +341,52 @@ impl TaskExecutor {
                 self.route_to_dlq(&env, fencing_token, &fp, &reason).await;
             }
         }
+    }
+
+    /// Resubmits a long-backoff retry (`> 10s`) to `ingress-service` over pure `tonic` gRPC
+    /// (`scheduler.v1.JobSchedulerService/BatchSubmitJobs`) so `.deferred` stays lean.
+    async fn resubmit_via_grpc(
+        &self,
+        ingress_url: &str,
+        env: &TaskExecutionEnvelope,
+    ) -> anyhow::Result<()> {
+        let mut client =
+            JobSchedulerServiceClient::connect(ingress_url.trim_end_matches('/').to_string())
+                .await?;
+        let item = pb::SubmitJobItem {
+            idempotency_key: format!("{}:retry:{}", env.idempotency_key, env.retry_count),
+            job_type: String::new(),
+            scheduled_epoch_ms: env.scheduled_epoch_ms,
+            deadline_epoch_ms: env.deadline_epoch_ms.unwrap_or(0),
+            priority_tier: tier_to_proto(env.priority_tier),
+            execution_target: Some(target_to_proto(&env.execution_target)),
+            payload_descriptor: Some(pb::PayloadDescriptor {
+                inline_payload: env
+                    .payload_descriptor
+                    .inline_payload
+                    .clone()
+                    .unwrap_or_default(),
+                claim_check_uri: env
+                    .payload_descriptor
+                    .claim_check_uri
+                    .clone()
+                    .unwrap_or_default(),
+                content_type: env.payload_descriptor.content_type.clone(),
+            }),
+            retry_policy: Some(retry_to_proto(&env.retry_policy)),
+            is_recurring: env.parent_job_id.is_some(),
+            parent_job_id: env
+                .parent_job_id
+                .clone()
+                .unwrap_or_else(|| env.job_id.clone()),
+        };
+        client
+            .batch_submit_jobs(pb::BatchSubmitJobsRequest {
+                tenant_id: env.tenant_id.clone(),
+                jobs: vec![item],
+            })
+            .await?;
+        Ok(())
     }
 
     /// Deflects a task to the tier's `.deferred` Kafka topic with maturity timestamp and hop count headers.

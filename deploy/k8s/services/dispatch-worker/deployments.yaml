@@ -66,6 +66,8 @@ spec:
               value: "redis://scheduler-idemp-redis-0.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-1.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-2.scheduler-idemp-redis-headless:6379"
             - name: S3_GATEWAY_URL
               value: "http://minio:9000"
+            - name: INGRESS_RESUBMIT_URL
+              value: "http://ingress-service:50050"
             - name: WORKER_ID
               valueFrom:
                 fieldRef:
@@ -161,6 +163,8 @@ spec:
               value: "redis://scheduler-idemp-redis-0.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-1.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-2.scheduler-idemp-redis-headless:6379"
             - name: S3_GATEWAY_URL
               value: "http://minio:9000"
+            - name: INGRESS_RESUBMIT_URL
+              value: "http://ingress-service:50050"
             - name: WORKER_ID
               valueFrom:
                 fieldRef:
@@ -250,6 +254,8 @@ spec:
               value: "redis://scheduler-idemp-redis-0.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-1.scheduler-idemp-redis-headless:6379,redis://scheduler-idemp-redis-2.scheduler-idemp-redis-headless:6379"
             - name: S3_GATEWAY_URL
               value: "http://minio:9000"
+            - name: INGRESS_RESUBMIT_URL
+              value: "http://ingress-service:50050"
             - name: WORKER_ID
               valueFrom:
                 fieldRef:

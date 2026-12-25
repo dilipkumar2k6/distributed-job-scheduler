@@ -11,6 +11,7 @@ use config_kit::DynamicConfigStore;
 use dispatch_worker::dispatch_loop::run_dispatch_loop;
 use dispatch_worker::execution::adapters::AdapterRegistry;
 use dispatch_worker::execution::claim_check::PayloadResolver;
+use dispatch_worker::execution::lease_reaper::LeaseReaper;
 use dispatch_worker::execution::task_executor::TaskExecutor;
 use dispatch_worker::isolation::circuit_breaker::TenantCircuitBreaker;
 use dispatch_worker::isolation::tenant_semaphore::TenantSemaphoreManager;
@@ -120,6 +121,15 @@ async fn main() -> Result<()> {
         config_store.clone(),
     );
 
+    let lease_reaper = LeaseReaper::new(
+        args.tier,
+        args.worker_id.clone(),
+        availability_zone.clone(),
+        lease_store.clone(),
+        producer.clone(),
+        metrics.clone(),
+    );
+
     let executor = TaskExecutor::new(
         args.worker_id,
         availability_zone.clone(),
@@ -131,16 +141,18 @@ async fn main() -> Result<()> {
         circuit_breaker.clone(),
         metrics.clone(),
         args.ingress_resubmit_url,
-    );
+    )
+    .with_lease_reaper(lease_reaper.clone());
 
-    // Propagate SIGINT/SIGTERM via a shared CancellationToken so the dispatch loop can
-    // pause partitions, drain in-flight tasks, and sync-commit contiguous offsets.
+    // Propagate SIGINT/SIGTERM via a shared CancellationToken so the dispatch loop and
+    // lease reaper can pause partitions, drain in-flight tasks, and exit cleanly.
     let shutdown = CancellationToken::new();
     let sig_cancel = shutdown.clone();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
         sig_cancel.cancel();
     });
+    lease_reaper.spawn_loop(shutdown.clone());
 
     run_dispatch_loop(
         args.tier,
