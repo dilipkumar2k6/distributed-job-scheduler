@@ -84,6 +84,20 @@ Hard jurisdictional boundaries:
 - **EU Sovereign Pool**: `europe-west1` → `europe-east1` *(never fails over to US / strict GDPR)*
 - Cross-border requests are rejected at ingress (`Status::permission_denied` over gRPC / `HTTP 451` via `ops-dashboard`).
 
+### System Requirements
+
+Running all **5 sovereign regions simultaneously** (`16 kind nodes`: 1 control-plane + 15 AZ workers, with 3-AZ `etcd` Raft, 3-AZ Redis Clusters, ScyllaDB, dual Kafka, MinIO, Envoy Delta-xDS, and all 7 Rust services per region) requires:
+
+| Resource | Minimum (with `local-dev-sizing`) | Recommended |
+| :--- | :--- | :--- |
+| **Container VM RAM** (OrbStack / Docker Desktop) | **12 GB** (~8–9 GB active RSS) | **16 GB+** (leaves headroom for parallel Docker builds) |
+| **CPU** | **8 cores** | **12+ cores** (Apple Silicon / modern x86_64) |
+| **Free Disk Space** | **25 GB** (Rust build cache + 16 node images + infra images) | **40 GB+** |
+| **Container Runtime** | OrbStack (recommended on macOS) or Docker Desktop 4.30+ | OrbStack (macOS) / native Docker Engine (Linux) |
+| **CLI Tools** | `docker`, `kind` ≥ 0.24, `kubectl` ≥ 1.30, `jq` | + `make` |
+
+> **Tip**: If your laptop has < 12 GB RAM for Docker/OrbStack, deploy 1 US + 1 EU region (`local-region-us-east` and `local-region-eu-west`) instead of all 5 regions, or run `make test-docker` for the fast in-process suite.
+
 ### 0. Install Prerequisites (macOS / Homebrew)
 
 ```bash
@@ -136,22 +150,49 @@ kubectl get pods -n scheduler-us-east1
 kubectl get pods -n scheduler-eu-west1
 ```
 
-### 4. Forward Envoy Geo-LB (`:8088` / `:9901`) & Test Sovereign Routing
+### 4. Open the Ops Dashboard & Test Sovereign Routing
 
-In one terminal:
+Forward Envoy Geo-LB (`:8088` data plane / `:9901` admin):
 
 ```bash
 kubectl port-forward -n geo-edge svc/envoy-geo-lb 8088:8088 9901:9901
 ```
 
-In another terminal:
+In another terminal, test hard US vs. EU sovereign routing:
 
 ```bash
 curl -i -H "x-client-jurisdiction: us" http://localhost:8088/api/v1/analytics/summary
 curl -i -H "x-client-jurisdiction: eu" http://localhost:8088/api/v1/analytics/summary
 ```
 
-**Teardown:** `kind delete cluster --name scheduler-sovereign-5region`.
+To open the interactive **Ops Dashboard UI** in your browser for US and EU side-by-side:
+
+```bash
+# US (us-east1) -> http://localhost:8090
+kubectl port-forward -n scheduler-us-east1 svc/ops-dashboard 8090:8090
+
+# EU (europe-west1) -> http://localhost:8091
+kubectl port-forward -n scheduler-eu-west1 svc/ops-dashboard 8091:8090
+```
+
+*(You can also open **http://localhost:8088** for the Envoy Geo-LB UI and **http://localhost:9901** for the Envoy Admin console.)*
+
+### 5. Teardown & Free Local Resources
+
+Destroy the 16-node `kind` cluster (immediately frees all ~8–9 GB RAM, CPU, and node containers):
+
+```bash
+kind delete cluster --name scheduler-sovereign-5region
+# (or: make k8s-down)
+```
+
+*(Optional)* Also remove locally built `:local` images and Docker build cache to reclaim disk space:
+
+```bash
+docker rmi -f dispatch-worker:local deferred-forwarder:local scheduler-coordinator:local \
+  scheduler-node:local ingress-service:local recurring-engine:local ops-dashboard:local sovereign-e2e:local
+docker builder prune -f
+```
 
 ---
 
