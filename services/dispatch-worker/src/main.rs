@@ -11,7 +11,7 @@ use config_kit::DynamicConfigStore;
 use dispatch_worker::dispatch_loop::run_dispatch_loop;
 use dispatch_worker::execution::adapters::AdapterRegistry;
 use dispatch_worker::execution::claim_check::PayloadResolver;
-use dispatch_worker::execution::worker_pool::TaskExecutor;
+use dispatch_worker::execution::task_executor::TaskExecutor;
 use dispatch_worker::isolation::circuit_breaker::TenantCircuitBreaker;
 use dispatch_worker::isolation::tenant_semaphore::TenantSemaphoreManager;
 use kafka_kit::producer::KafkaDispatchProducer;

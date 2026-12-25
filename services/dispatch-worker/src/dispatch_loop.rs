@@ -4,7 +4,7 @@
 //! anti-OOM pause/resume watermark hysteresis, per-tenant isolation (circuit breaker
 //! + semaphores), out-of-order contiguous offset tracking, and graceful SIGTERM drain.
 
-use crate::execution::worker_pool::TaskExecutor;
+use crate::execution::task_executor::TaskExecutor;
 use crate::isolation::circuit_breaker::TenantCircuitBreaker;
 use crate::isolation::tenant_semaphore::{AcquireFailure, TenantSemaphoreManager};
 use anyhow::Result;

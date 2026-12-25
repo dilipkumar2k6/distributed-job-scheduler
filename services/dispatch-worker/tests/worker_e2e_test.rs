@@ -13,7 +13,7 @@ use common_types::{
 use config_kit::DynamicConfigStore;
 use dispatch_worker::execution::adapters::{ExecutionAdapter, ExecutionOutcome};
 use dispatch_worker::execution::claim_check::PayloadResolver;
-use dispatch_worker::execution::worker_pool::TaskExecutor;
+use dispatch_worker::execution::task_executor::TaskExecutor;
 use dispatch_worker::isolation::circuit_breaker::TenantCircuitBreaker;
 use dispatch_worker::isolation::tenant_semaphore::TenantSemaphoreManager;
 use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
