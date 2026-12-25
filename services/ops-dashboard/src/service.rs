@@ -111,9 +111,27 @@ impl OpsDashboardService {
         Ok(res)
     }
 
-    /// Module 3: Inspect Job & Live Lifecycle Timeline.
+    /// Module 3: Inspect Job & Live Lifecycle Timeline (in-memory read-path store only).
     pub fn get_job(&self, job_id: &str) -> Option<JobRecord> {
         self.store.get_job(job_id)
+    }
+
+    /// Module 3 (Section 14.2): Multi-Storage-Layer `GetJobStatus` precedence waterfall
+    /// (`scheduler-idemp-redis` > `scheduler-edge-redis` > `ScyllaDB job_lookup` > `OpsDashboardStore`).
+    pub async fn get_job_status(
+        &self,
+        tenant_id: Option<&str>,
+        job_id: &str,
+    ) -> Option<crate::get_job_status::JobStatusView> {
+        crate::get_job_status::resolve_job_status(
+            tenant_id,
+            job_id,
+            &self.ingress.lease_store(),
+            &self.ingress.edge_store(),
+            &self.ingress.shard_store(),
+            &self.store,
+        )
+        .await
     }
 
     /// Module 4: Analytics & SLO Burn-Rate Evaluation.
@@ -137,8 +155,10 @@ impl OpsDashboardService {
         )]
     }
 
-    /// Module 5: Replay a single DLQ job back onto `jobs.dispatch.<tier>` with `retry_count = 0`
-    /// and emit a `JobLifecycleState::Replayed` audit event.
+    /// Module 5: Replay a single DLQ job through standard `BatchSubmitJobs` ingress (Section 9.7):
+    /// resets `retry_count = 0`, rotates `idempotency_key` (avoiding `SkipDuplicate` on the
+    /// terminal `DEAD_LETTERED` Redis key), preserves `parent_job_id` for replay lineage,
+    /// submits into Band 1 for immediate execution, and emits a `JobLifecycleState::Replayed` audit event.
     pub async fn replay_dlq_job(&self, job_id: &str) -> Result<TaskExecutionEnvelope> {
         // Look up the dead-lettered envelope from the read-path DLQ index.
         let entry: DlqEntry = self
@@ -146,37 +166,62 @@ impl OpsDashboardService {
             .get_dlq_entry(job_id)
             .ok_or_else(|| anyhow!("DLQ entry not found for {job_id}"))?;
 
-        // Reset retry_count to 0 and refresh scheduled_epoch_ms so the replayed job receives a
-        // fresh retry budget on `jobs.dispatch.<tier>` rather than immediately re-entering DLQ.
-        let mut env = entry.envelope.clone();
-        env.retry_count = 0;
-        env.scheduled_epoch_ms = Utc::now().timestamp_millis();
+        let now_ms = Utc::now().timestamp_millis();
+        let replay_idem = format!("{}:replay:{}", entry.envelope.idempotency_key, now_ms);
+        let orig_payload = entry
+            .envelope
+            .payload_descriptor
+            .inline_payload
+            .clone()
+            .unwrap_or_default();
 
-        // Re-publish the reset envelope onto its tier's Kafka dispatch topic.
-        let payload = serde_json::to_vec(&env)?;
-        self.producer
-            .send(
-                &env.priority_tier.dispatch_topic(),
-                &env.tenant_id,
-                &payload,
-                &HashMap::new(),
+        // Re-submit through `IngressService::submit_batch` (Band 1 immediate execution) so the
+        // replayed job passes sovereignty fencing, gets a fresh `job_id` & rotated `idempotency_key`,
+        // and is not dropped as a duplicate by `dispatch-worker`'s Redis pre-flight barrier.
+        let results = self
+            .ingress
+            .submit_batch(
+                vec![SubmitJobItem {
+                    tenant_id: entry.envelope.tenant_id.clone(),
+                    idempotency_key: replay_idem.clone(),
+                    requested_tier: entry.envelope.priority_tier,
+                    scheduled_epoch_ms: now_ms,
+                    deadline_epoch_ms: entry.envelope.deadline_epoch_ms,
+                    execution_target: entry.envelope.execution_target.clone(),
+                    payload_bytes: orig_payload,
+                    retry_policy: entry.envelope.retry_policy.clone(),
+                    is_recurring: false,
+                    parent_job_id: Some(entry.envelope.job_id.clone()),
+                    data_residency: Some(entry.envelope.data_residency),
+                }],
+                now_ms,
             )
             .await?;
 
-        // Emit a `Replayed` lifecycle audit event to Kafka, index it locally, and mark DLQ entry replayed.
+        let mut env = entry.envelope.clone();
+        if let Some(res) = results.first() {
+            env.job_id = res.job_id.clone();
+        }
+        env.idempotency_key = replay_idem;
+        env.parent_job_id = Some(entry.job_id.clone());
+        env.retry_count = 0;
+        env.scheduled_epoch_ms = now_ms;
+
+        // Emit a `Replayed` lifecycle audit event on the original dead-lettered `job_id`,
+        // index it locally, and mark the DLQ entry as replayed.
         let ev = LifecycleEvent::new(
-            &env,
+            &entry.envelope,
             JobLifecycleState::Replayed,
             "ops-dashboard-replay",
             0,
             "regional",
             None,
-            None,
+            Some(format!("replayed as {}", env.job_id)),
         );
         self.producer
             .send(
                 PriorityTier::lifecycle_topic(),
-                &env.job_id,
+                &entry.job_id,
                 &serde_json::to_vec(&ev)?,
                 &HashMap::new(),
             )

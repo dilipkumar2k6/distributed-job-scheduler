@@ -324,14 +324,36 @@ async fn verify_four_bands_in_region(ctx: &E2eContext, region: &RegionEndpoints)
         bail!("expected Edge Redis idempotency key to exist in {}", region.region);
     }
 
-    // Verify ScyllaDB: Band 3 & Band 4 persisted, while Band 1 & Band 2 bypassed ScyllaDB completely.
+    // Verify ScyllaDB (polling briefly for async `buffered-ingestion-consumer` drain from `jobs.ingress.buffered`):
+    // Band 3 & Band 4 persisted, while Band 1 & Band 2 bypassed ScyllaDB completely.
     let store = ScyllaShardStore::connect(&[region.scylla_contact_point.clone()]).await?;
     let bucket_now = ScheduledJobRow::time_bucket_for_ms(now_ms + 20_000);
-    let page_b3 = store
-        .scan_frontier_page(&tenant, bucket_now, b3.virtual_shard_id, now_ms, now_ms + 120_000, 100, None)
-        .await?;
-    if !page_b3.rows.iter().any(|r| r.job_id == b3.job_id) {
+    let bucket_b4 = ScheduledJobRow::time_bucket_for_ms(now_ms + 2_700_000);
+    let mut b3_found = false;
+    let mut b4_found = false;
+    for _ in 0..25 {
+        if !b3_found {
+            let page_b3 = store
+                .scan_frontier_page(&tenant, bucket_now, b3.virtual_shard_id, now_ms, now_ms + 120_000, 100, None)
+                .await?;
+            b3_found = page_b3.rows.iter().any(|r| r.job_id == b3.job_id);
+        }
+        if !b4_found {
+            let page_b4 = store
+                .scan_frontier_page(&tenant, bucket_b4, b4.virtual_shard_id, now_ms + 2_600_000, now_ms + 2_800_000, 100, None)
+                .await?;
+            b4_found = page_b4.rows.iter().any(|r| r.job_id == b4.job_id);
+        }
+        if b3_found && b4_found {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if !b3_found {
         bail!("Band 3 job {} missing from ScyllaDB in {}", b3.job_id, region.region);
+    }
+    if !b4_found {
+        bail!("Band 4 job {} missing from ScyllaDB in {}", b4.job_id, region.region);
     }
     let page_b1 = store
         .scan_frontier_page(&tenant, bucket_now, b1.virtual_shard_id, now_ms - 5_000, now_ms + 60_000, 100, None)
@@ -345,12 +367,35 @@ async fn verify_four_bands_in_region(ctx: &E2eContext, region: &RegionEndpoints)
     if page_b2.rows.iter().any(|r| r.job_id == b2.job_id) {
         bail!("Band 2 job {} should have bypassed ScyllaDB!", b2.job_id);
     }
-    let bucket_b4 = ScheduledJobRow::time_bucket_for_ms(now_ms + 2_700_000);
-    let page_b4 = store
-        .scan_frontier_page(&tenant, bucket_b4, b4.virtual_shard_id, now_ms + 2_600_000, now_ms + 2_800_000, 100, None)
-        .await?;
-    if !page_b4.rows.iter().any(|r| r.job_id == b4.job_id) {
-        bail!("Band 4 job {} missing from ScyllaDB in {}", b4.job_id, region.region);
+
+    // Verify gRPC `JobSchedulerService/GetJobStatus` (Section 14.2 3-tier waterfall on ingress-service)
+    // across Band 1 (Edge/Idemp Redis) and Band 4 (Edge Redis / ScyllaDB job_lookup).
+    for jid in [&b1.job_id, &b3.job_id, &b4.job_id] {
+        let gs = client
+            .get_job_status(pb::GetJobStatusRequest {
+                tenant_id: tenant.clone(),
+                job_id: jid.clone(),
+            })
+            .await?
+            .into_inner();
+        if gs.job_id != *jid {
+            bail!("gRPC GetJobStatus job_id mismatch: expected {jid}, got {}", gs.job_id);
+        }
+    }
+
+    // Verify `ops-dashboard` 4-tier waterfall endpoint (`GET /api/v1/jobs/:tenant_id/:job_id`).
+    let dash_url = format!("{}/api/v1/jobs/{}/{}", region.ops_dashboard_url, tenant, b4.job_id);
+    let dash_resp = ctx.http.get(&dash_url).send().await?;
+    if !dash_resp.status().is_success() {
+        bail!("ops-dashboard GetJobStatus {dash_url} returned HTTP {}", dash_resp.status());
+    }
+    let dash_json: Value = dash_resp.json().await?;
+    let resolved_from = dash_json["resolved_from"].as_str().unwrap_or("");
+    if !matches!(
+        resolved_from,
+        "scheduler-idemp-redis" | "scheduler-edge-redis" | "scylla-job-lookup"
+    ) {
+        bail!("expected live storage tier in resolved_from for {}, got '{resolved_from}'", b4.job_id);
     }
 
     Ok(())
@@ -381,6 +426,15 @@ pub async fn e2e_4_four_phase_cancellation(ctx: &E2eContext) -> Result<()> {
     let job_id = sub.results[0].job_id.clone();
     let shard = sub.results[0].virtual_shard_id;
 
+    // Wait briefly for `buffered-ingestion-consumer` to persist the Band 3 row to ScyllaDB before cancelling.
+    let store = ScyllaShardStore::connect(&[region.scylla_contact_point.clone()]).await?;
+    for _ in 0..25 {
+        if store.lookup_job(tenant, &job_id).await?.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
     let cancel = client
         .cancel_job(pb::CancelJobRequest {
             tenant_id: tenant.to_string(),
@@ -400,7 +454,6 @@ pub async fn e2e_4_four_phase_cancellation(ctx: &E2eContext) -> Result<()> {
     }
 
     // Verify real ScyllaDB status == CANCELLED.
-    let store = ScyllaShardStore::connect(&[region.scylla_contact_point.clone()]).await?;
     let bucket = ScheduledJobRow::time_bucket_for_ms(now_ms + 45_000);
     let page = store
         .scan_frontier_page(tenant, bucket, shard, now_ms, now_ms + 120_000, 100, None)
@@ -412,6 +465,25 @@ pub async fn e2e_4_four_phase_cancellation(ctx: &E2eContext) -> Result<()> {
         .context("cancelled job not found in ScyllaDB")?;
     if row.job_status != "CANCELLED" {
         bail!("expected ScyllaDB job_status=CANCELLED, got {}", row.job_status);
+    }
+
+    // Verify both gRPC `GetJobStatus` and `ops-dashboard` 4-tier waterfall resolve Tier 1 CANCELLED.
+    let gs = client
+        .get_job_status(pb::GetJobStatusRequest {
+            tenant_id: tenant.to_string(),
+            job_id: job_id.clone(),
+        })
+        .await?
+        .into_inner();
+    if gs.state != pb::JobLifecycleState::Cancelled as i32 {
+        bail!("expected gRPC GetJobStatus CANCELLED, got state={}", gs.state);
+    }
+    let dash_url = format!("{}/api/v1/jobs/{}/{}", region.ops_dashboard_url, tenant, job_id);
+    let dash_json: Value = ctx.http.get(&dash_url).send().await?.json().await?;
+    if dash_json["current_state"].as_str() != Some("CANCELLED")
+        || dash_json["resolved_from"].as_str() != Some("scheduler-idemp-redis")
+    {
+        bail!("expected ops-dashboard Tier 1 CANCELLED from scheduler-idemp-redis, got {dash_json}");
     }
 
     info!(%job_id, "E2E-4 passed");
@@ -498,10 +570,12 @@ pub async fn e2e_6_ops_dashboard_apis_and_regional_isolation(ctx: &E2eContext) -
     for region in [&ctx.topo.us_regions[0], &ctx.topo.eu_regions[0]] {
         for path in [
             "/api/v1/jobs",
+            "/api/v1/jobs?tenant_id=us-cancel-test&tier=tier1",
             "/api/v1/analytics/summary",
             "/api/v1/analytics/slos",
             "/api/v1/cluster/topology",
             "/api/v1/dlq",
+            "/api/v1/dlq?fingerprint=HTTP_400",
         ] {
             let url = format!("{}{path}", region.ops_dashboard_url);
             let resp = ctx.http.get(&url).send().await?;
@@ -509,6 +583,39 @@ pub async fn e2e_6_ops_dashboard_apis_and_regional_isolation(ctx: &E2eContext) -
                 bail!("ops-dashboard {url} returned HTTP {}", resp.status());
             }
             let _: Value = resp.json().await?;
+        }
+    }
+
+    // Verify DLQ simulate -> filtered list -> BatchSubmitJobs replay with rotated idempotency_key.
+    let us = &ctx.topo.us_regions[0];
+    let sim_resp = ctx
+        .http
+        .post(format!("{}/api/v1/dlq/simulate", us.ops_dashboard_url))
+        .send()
+        .await?;
+    if !sim_resp.status().is_success() {
+        bail!("ops-dashboard DLQ simulate returned HTTP {}", sim_resp.status());
+    }
+    let sim_json: Value = sim_resp.json().await?;
+    if let Some(dlq_job_id) = sim_json["job_id"].as_str() {
+        let rep_resp = ctx
+            .http
+            .post(format!("{}/api/v1/dlq/{dlq_job_id}/replay", us.ops_dashboard_url))
+            .send()
+            .await?;
+        if !rep_resp.status().is_success() {
+            bail!("ops-dashboard DLQ replay for {dlq_job_id} returned HTTP {}", rep_resp.status());
+        }
+        let rep_json: Value = rep_resp.json().await?;
+        let replayed = &rep_json["replayed"];
+        if replayed["retry_count"].as_u64() != Some(0)
+            || !replayed["idempotency_key"]
+                .as_str()
+                .unwrap_or("")
+                .contains(":replay:")
+            || replayed["parent_job_id"].as_str() != Some(dlq_job_id)
+        {
+            bail!("unexpected DLQ replay payload: {rep_json}");
         }
     }
 

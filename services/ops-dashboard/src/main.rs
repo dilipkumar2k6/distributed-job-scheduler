@@ -8,9 +8,11 @@ use axum::{
     Router,
 };
 use clap::Parser;
-use common_types::{LifecycleEvent, PriorityTier};
+use common_types::{
+    LifecycleEvent, PriorityTier, TaskExecutionEnvelope, HEADER_ERROR_FINGERPRINT,
+};
 use ops_dashboard::service::OpsDashboardService;
-use ops_dashboard::store::OpsDashboardStore;
+use ops_dashboard::store::{DlqEntry, OpsDashboardStore};
 use ops_dashboard::{
     analytics_slos_rpc, analytics_summary_rpc, cancel_job_rpc, cluster_topology_rpc,
     create_schedule_rpc, dashboard_ui_rpc, get_job_rpc, list_dlq_rpc, list_jobs_rpc,
@@ -21,11 +23,12 @@ use ingress_service::in_memory_test_claim_check_store::InMemoryTestClaimCheckSto
 use ingress_service::in_memory_test_scheduler_node_router::InMemoryTestSchedulerNodeRouter;
 use ingress_service::ingress_service::IngressService;
 use ingress_service::payload_offload_store::{ClaimCheckStore, S3ClaimCheckStore};
-use ingress_service::scheduler_node_router::{HttpSchedulerNodeRouter, SchedulerNodeRouter};
+use ingress_service::scheduler_node_router::{GrpcSchedulerNodeRouter, SchedulerNodeRouter};
 use kafka_kit::build_consumer_config;
 use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
 use kafka_kit::producer::{DispatchProducer, KafkaDispatchProducer};
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
+use rdkafka::message::Headers;
 use rdkafka::Message;
 use recurring_engine::engine::RecurringEngine;
 use redis_kit::in_memory_test_edge_store::InMemoryTestEdgeStore;
@@ -58,6 +61,9 @@ struct Args {
     s3_endpoint: String,
     #[arg(long, env = "S3_BUCKET", default_value = "scheduler-claim-check")]
     s3_bucket: String,
+    /// Optional Envoy Delta-xDS Smart-LB gRPC URL (e.g. `http://envoy-shard-router:15001`).
+    #[arg(long, env = "ENVOY_XDS_ROUTER_URL", default_value = "")]
+    envoy_xds_router_url: String,
     #[arg(long, env = "SCHEDULER_NODE_GRPC_PORT", default_value_t = 50051)]
     scheduler_node_port: u16,
     #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:8090")]
@@ -110,12 +116,16 @@ async fn main() -> Result<()> {
         Arc::new(S3ClaimCheckStore::new(&args.s3_endpoint, &args.s3_bucket)?)
     };
 
-    // Initialize Envoy xDS control plane and direct/in-memory scheduler node router.
+    // Initialize Envoy xDS control plane and Envoy-routed / direct / in-memory scheduler node router.
     let xds = XdsControlPlane::new();
-    let router: Arc<dyn SchedulerNodeRouter> = if args.scylla_contact_points.trim().is_empty() {
+    let router: Arc<dyn SchedulerNodeRouter> = if !args.envoy_xds_router_url.trim().is_empty() {
+        Arc::new(GrpcSchedulerNodeRouter::via_envoy(
+            &args.envoy_xds_router_url,
+        )?)
+    } else if args.scylla_contact_points.trim().is_empty() {
         Arc::new(InMemoryTestSchedulerNodeRouter::with_xds(xds.clone()))
     } else {
-        Arc::new(HttpSchedulerNodeRouter::direct_with_xds(
+        Arc::new(GrpcSchedulerNodeRouter::direct_with_xds(
             xds.clone(),
             args.scheduler_node_port,
         )?)
@@ -164,8 +174,9 @@ async fn main() -> Result<()> {
         producer,
     ));
 
-    // Background Kafka consumer ingesting `jobs.events.lifecycle` emitted by all regional pods
-    // so the Control Plane Dashboard reflects live cross-pod job transitions & DLQ events.
+    // Background Kafka consumer ingesting both `jobs.events.lifecycle` AND `jobs.dlq.tier{0,1,2}`
+    // emitted by all regional pods so the Control Plane Dashboard reflects live cross-pod job
+    // transitions and real dead-lettered jobs for triage & replay.
     if !args.kafka_brokers.trim().is_empty() {
         let brokers = args.kafka_brokers.clone();
         let rack = args.local_region.clone();
@@ -177,27 +188,67 @@ async fn main() -> Result<()> {
                 "ops-dashboard-lifecycle-group",
                 &rack,
             );
+            let dlq_t0 = PriorityTier::Tier0.dlq_topic();
+            let dlq_t1 = PriorityTier::Tier1.dlq_topic();
+            let dlq_t2 = PriorityTier::Tier2.dlq_topic();
+            let topics = [
+                PriorityTier::lifecycle_topic(),
+                dlq_t0.as_str(),
+                dlq_t1.as_str(),
+                dlq_t2.as_str(),
+            ];
             match cfg.create::<StreamConsumer>() {
                 Ok(consumer) => {
-                    if let Err(err) = consumer.subscribe(&[PriorityTier::lifecycle_topic()]) {
-                        warn!(error = %err, "ops-dashboard lifecycle kafka subscribe failed");
+                    if let Err(err) = consumer.subscribe(&topics) {
+                        warn!(error = %err, "ops-dashboard lifecycle/dlq kafka subscribe failed");
                         return;
                     }
                     loop {
                         match consumer.recv().await {
                             Ok(msg) => {
                                 if let Some(payload) = msg.payload() {
-                                    if let Ok(ev) = serde_json::from_slice::<LifecycleEvent>(payload) {
-                                        cp_bg.store.ingest_lifecycle_event(ev);
+                                    if msg.topic() == PriorityTier::lifecycle_topic() {
+                                        if let Ok(ev) =
+                                            serde_json::from_slice::<LifecycleEvent>(payload)
+                                        {
+                                            cp_bg.store.ingest_lifecycle_event(ev);
+                                        }
+                                    } else if let Ok(env) =
+                                        serde_json::from_slice::<TaskExecutionEnvelope>(payload)
+                                    {
+                                        // Extract `x-error-fingerprint` header if present on the DLQ record.
+                                        let mut fp = "DLQ_UNCLASSIFIED".to_string();
+                                        if let Some(hdrs) = msg.headers() {
+                                            for i in 0..hdrs.count() {
+                                                let h = hdrs.get(i);
+                                                if h.key == HEADER_ERROR_FINGERPRINT {
+                                                    if let Some(val) = h
+                                                        .value
+                                                        .and_then(|b| std::str::from_utf8(b).ok())
+                                                    {
+                                                        fp = val.to_string();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        cp_bg.store.ingest_dlq_entry(DlqEntry {
+                                            job_id: env.job_id.clone(),
+                                            tenant_id: env.tenant_id.clone(),
+                                            priority_tier: env.priority_tier,
+                                            error_fingerprint: fp,
+                                            error_message: format!("dead-lettered on {}", msg.topic()),
+                                            envelope: env,
+                                            replayed: false,
+                                        });
                                     }
                                 }
                                 let _ = consumer.commit_message(&msg, CommitMode::Async);
                             }
-                            Err(err) => warn!(error = %err, "ops-dashboard lifecycle recv error"),
+                            Err(err) => warn!(error = %err, "ops-dashboard lifecycle/dlq recv error"),
                         }
                     }
                 }
-                Err(err) => warn!(error = %err, "failed to create ops-dashboard lifecycle consumer"),
+                Err(err) => warn!(error = %err, "failed to create ops-dashboard lifecycle/dlq consumer"),
             }
         });
     }
@@ -222,6 +273,10 @@ async fn main() -> Result<()> {
         )
         .route("/api/v1/jobs", get(list_jobs_rpc::handle))
         .route("/api/v1/jobs/:job_id", get(get_job_rpc::handle))
+        .route(
+            "/api/v1/jobs/:tenant_id/:job_id",
+            get(get_job_rpc::handle_with_tenant),
+        )
         .route(
             "/api/v1/analytics/summary",
             get(analytics_summary_rpc::handle),

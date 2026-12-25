@@ -163,12 +163,26 @@ pub struct FrontierPage {
     pub next_cursor: Option<FrontierCursor>,
 }
 
+/// Point-lookup row returned from `scheduler.job_lookup` for `GetJobStatus` Tier 3 resolution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobLookupRecord {
+    pub tenant_id: String,
+    pub job_id: String,
+    pub time_bucket: i32,
+    pub virtual_shard_id: i32,
+    pub scheduled_time: i64,
+    pub job_status: String,
+}
+
 /// Storage abstraction over Regional 3-AZ ScyllaDB (`scheduled_jobs`, `shard_leases`, `shard_progress`).
 /// Implemented by both `ScyllaShardStore` (production CQL + Paxos LWT) and `InMemoryTestShardStore` (tests).
 #[async_trait]
 pub trait ShardStore: Send + Sync {
     /// Persists a scheduled job row into `scheduled_jobs` and its point-lookup index `job_lookup`.
     async fn upsert_scheduled_job(&self, row: ScheduledJobRow) -> Result<()>;
+
+    /// O(1) point lookup in `scheduler.job_lookup` by `(tenant_id, job_id)` for `GetJobStatus` Tier 3.
+    async fn lookup_job(&self, tenant_id: &str, job_id: &str) -> Result<Option<JobLookupRecord>>;
 
     /// Marks an existing job `CANCELLED` in both `scheduled_jobs` and `job_lookup`.
     async fn mark_job_cancelled(&self, tenant_id: &str, job_id: &str) -> Result<()>;
@@ -303,6 +317,32 @@ impl ShardStore for ScyllaShardStore {
             )
             .await?;
         Ok(())
+    }
+
+    async fn lookup_job(&self, tenant_id: &str, job_id: &str) -> Result<Option<JobLookupRecord>> {
+        // O(1) primary-key lookup on `scheduler.job_lookup` (zero time-bucket scans).
+        let res = self
+            .session
+            .query_unpaged(
+                "SELECT time_bucket, virtual_shard_id, scheduled_time, job_status \
+                 FROM scheduler.job_lookup WHERE tenant_id = ? AND job_id = ?",
+                (tenant_id, job_id),
+            )
+            .await?;
+        if let Some((time_bucket, virtual_shard_id, scheduled_time, job_status)) =
+            res.maybe_first_row_typed::<(i32, i32, i64, String)>()?
+        {
+            Ok(Some(JobLookupRecord {
+                tenant_id: tenant_id.to_string(),
+                job_id: job_id.to_string(),
+                time_bucket,
+                virtual_shard_id,
+                scheduled_time,
+                job_status,
+            }))
+        } else {
+            Ok(None)
+        }
     }
 
     async fn mark_job_cancelled(&self, tenant_id: &str, job_id: &str) -> Result<()> {

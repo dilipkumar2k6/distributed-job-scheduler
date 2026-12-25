@@ -8,6 +8,7 @@ pub mod cluster_topology_rpc;
 pub mod create_schedule_rpc;
 pub mod dashboard_ui_rpc;
 pub mod get_job_rpc;
+pub mod get_job_status;
 pub mod list_dlq_rpc;
 pub mod list_jobs_rpc;
 pub mod list_schedules_rpc;

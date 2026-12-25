@@ -86,6 +86,21 @@ impl IngressService {
         &self.local_region
     }
 
+    /// Returns a handle to the regional ScyllaDB `ShardStore` (used by `GetJobStatus` Tier 3).
+    pub fn shard_store(&self) -> Arc<dyn ShardStore> {
+        self.store.clone()
+    }
+
+    /// Returns a handle to `scheduler-idemp-redis` (used by `GetJobStatus` Tier 1).
+    pub fn lease_store(&self) -> Arc<dyn LeaseStore> {
+        self.redis.clone()
+    }
+
+    /// Returns a handle to `scheduler-edge-redis` (used by `GetJobStatus` Tier 2).
+    pub fn edge_store(&self) -> Arc<dyn EdgeStore> {
+        self.edge_store.clone()
+    }
+
     /// Attaches a direct Redis tombstone hook (e.g. `InMemoryTestLeaseStore::mark_cancelled`) for Phase 1 cancellation.
     pub fn with_cancel_hook(mut self, hook: Arc<dyn Fn(&str, &str) + Send + Sync>) -> Self {
         self.cancel_hook = Some(hook);

@@ -7,6 +7,7 @@ pub mod batch_submit_jobs;
 pub mod batch_submit_jobs_rpc;
 pub mod cancel_job;
 pub mod cancel_job_rpc;
+pub mod get_job_status_rpc;
 pub mod in_memory_test_claim_check_store;
 pub mod in_memory_test_scheduler_node_router;
 pub mod ingress_models;

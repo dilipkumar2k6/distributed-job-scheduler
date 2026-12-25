@@ -1,8 +1,8 @@
 //! In-memory test doubles for `scylla-kit`, kept separate from production ScyllaDB CQL code.
 
 use crate::{
-    FrontierCursor, FrontierPage, RecurringDefinitionRow, ScheduledJobRow, ShardLeaseRecord,
-    ShardProgressRecord, ShardStore,
+    FrontierCursor, FrontierPage, JobLookupRecord, RecurringDefinitionRow, ScheduledJobRow,
+    ShardLeaseRecord, ShardProgressRecord, ShardStore,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -72,6 +72,27 @@ impl ShardStore for InMemoryTestShardStore {
             .insert((row.tenant_id.clone(), row.job_id.clone()), (pk.clone(), ck.clone()));
         st.jobs.entry(pk).or_default().insert(ck, row);
         Ok(())
+    }
+
+    async fn lookup_job(&self, tenant_id: &str, job_id: &str) -> Result<Option<JobLookupRecord>> {
+        let st = self.state.read();
+        let Some((pk, ck)) = st
+            .lookup
+            .get(&(tenant_id.to_string(), job_id.to_string()))
+        else {
+            return Ok(None);
+        };
+        let Some(row) = st.jobs.get(pk).and_then(|part| part.get(ck)) else {
+            return Ok(None);
+        };
+        Ok(Some(JobLookupRecord {
+            tenant_id: row.tenant_id.clone(),
+            job_id: row.job_id.clone(),
+            time_bucket: row.time_bucket,
+            virtual_shard_id: row.virtual_shard_id,
+            scheduled_time: row.scheduled_time,
+            job_status: row.job_status.clone(),
+        }))
     }
 
     async fn mark_job_cancelled(&self, tenant_id: &str, job_id: &str) -> Result<()> {

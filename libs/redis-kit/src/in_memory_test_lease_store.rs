@@ -205,6 +205,24 @@ impl LeaseStore for InMemoryTestLeaseStore {
         Ok(RecoveryPrefilterStatus::Clear)
     }
 
+    async fn get_job_live_status(&self, tenant_id: &str, job_id: &str) -> Result<Option<String>> {
+        let st = self.state.lock();
+        let now = Instant::now();
+        if st.cancelled.contains(&cancelled_key(tenant_id, job_id)) {
+            return Ok(Some("CANCELLED".to_string()));
+        }
+        if let Some(raw) = st.terminal.get(&job_term_key(tenant_id, job_id)) {
+            let status = raw.split(':').next().unwrap_or("COMPLETED").to_string();
+            return Ok(Some(status));
+        }
+        if let Some((_, exp)) = st.leases.get(&lease_key(tenant_id, job_id)) {
+            if *exp > now {
+                return Ok(Some("EXECUTING".to_string()));
+            }
+        }
+        Ok(None)
+    }
+
     async fn set_cancelled_tombstone(
         &self,
         tenant_id: &str,

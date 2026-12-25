@@ -139,6 +139,11 @@ pub trait LeaseStore: Send + Sync {
         idempotency_key: &str,
     ) -> Result<RecoveryPrefilterStatus>;
 
+    /// Single-RTT lookup for `GetJobStatus` Tier 1 (`scheduler-idemp-redis`):
+    /// returns `"CANCELLED"`, terminal status (`"COMPLETED"` / `"DEAD_LETTERED"` / `"FAILED"`),
+    /// `"EXECUTING"` (active worker lease), or `None` if absent.
+    async fn get_job_live_status(&self, tenant_id: &str, job_id: &str) -> Result<Option<String>>;
+
     /// Phase 1 Cancellation Tombstone: writes `cancelled:{tenant_id:job_id}` with TTL (24h default)
     /// into `scheduler-idemp-redis` so any in-flight or redelivered job is dropped before execution.
     async fn set_cancelled_tombstone(
@@ -647,6 +652,51 @@ impl LeaseStore for RedisLeaseStore {
         } else {
             Ok(RecoveryPrefilterStatus::Clear)
         }
+    }
+
+    async fn get_job_live_status(&self, tenant_id: &str, job_id: &str) -> Result<Option<String>> {
+        // All three keys share the `{tenant_id:job_id}` Redis Cluster hash tag -> single-slot 1-RTT pipeline.
+        let (is_cancelled, term_val, has_lease): (bool, Option<String>, bool) = match &self.backend
+        {
+            RedisBackend::Cluster(c) => {
+                let mut conn = c.clone();
+                redis::pipe()
+                    .cmd("EXISTS")
+                    .arg(cancelled_key(tenant_id, job_id))
+                    .cmd("GET")
+                    .arg(job_term_key(tenant_id, job_id))
+                    .cmd("EXISTS")
+                    .arg(lease_key(tenant_id, job_id))
+                    .query_async(&mut conn)
+                    .await?
+            }
+            RedisBackend::Standalone(c) => {
+                let mut conn = c.clone();
+                redis::pipe()
+                    .cmd("EXISTS")
+                    .arg(cancelled_key(tenant_id, job_id))
+                    .cmd("GET")
+                    .arg(job_term_key(tenant_id, job_id))
+                    .cmd("EXISTS")
+                    .arg(lease_key(tenant_id, job_id))
+                    .query_async(&mut conn)
+                    .await?
+            }
+        };
+
+        // Precedence: CANCELLED > Terminal (`COMPLETED`/`DEAD_LETTERED`/`FAILED`) > EXECUTING.
+        if is_cancelled {
+            return Ok(Some("CANCELLED".to_string()));
+        }
+        if let Some(raw) = term_val {
+            // `job:term:` values are stored as `"<STATUS>:<worker_id>:<token>"` (e.g. "COMPLETED:w1:1").
+            let status = raw.split(':').next().unwrap_or("COMPLETED").to_string();
+            return Ok(Some(status));
+        }
+        if has_lease {
+            return Ok(Some("EXECUTING".to_string()));
+        }
+        Ok(None)
     }
 
     async fn set_cancelled_tombstone(

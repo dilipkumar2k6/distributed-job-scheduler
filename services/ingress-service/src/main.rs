@@ -8,7 +8,7 @@ use ingress_service::in_memory_test_scheduler_node_router::InMemoryTestScheduler
 use ingress_service::ingress_service::IngressService;
 use ingress_service::payload_offload_store::{ClaimCheckStore, S3ClaimCheckStore};
 use ingress_service::scheduler_node_router::{GrpcSchedulerNodeRouter, SchedulerNodeRouter};
-use ingress_service::{batch_submit_jobs_rpc, cancel_job_rpc};
+use ingress_service::{batch_submit_jobs_rpc, cancel_job_rpc, get_job_status_rpc};
 use kafka_kit::in_memory_test_dispatch_producer::InMemoryTestDispatchProducer;
 use kafka_kit::producer::{
     DispatchProducer, DualClusterDispatchProducer, KafkaDispatchProducer,
@@ -77,11 +77,9 @@ impl JobSchedulerService for IngressGrpcServer {
 
     async fn get_job_status(
         &self,
-        _request: Request<pb::GetJobStatusRequest>,
+        request: Request<pb::GetJobStatusRequest>,
     ) -> Result<Response<pb::GetJobStatusResponse>, Status> {
-        Err(Status::unimplemented(
-            "GetJobStatus is served by the decoupled ops-dashboard read store",
-        ))
+        get_job_status_rpc::handle(&self.svc, request).await
     }
 
     async fn cancel_job(
