@@ -16,112 +16,82 @@ nodes:
   # ==================== US SOVEREIGN JURISDICTION (3 Regions x 3 AZs) ====================
   # --- Region 1: us-east1 (3 AZs) ---
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=us,topology.kubernetes.io/region=us-east1,topology.kubernetes.io/zone=us-east1-b"
+    labels:
+      scheduler.io/jurisdiction: us
+      topology.kubernetes.io/region: us-east1
+      topology.kubernetes.io/zone: us-east1-b
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=us,topology.kubernetes.io/region=us-east1,topology.kubernetes.io/zone=us-east1-c"
+    labels:
+      scheduler.io/jurisdiction: us
+      topology.kubernetes.io/region: us-east1
+      topology.kubernetes.io/zone: us-east1-c
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=us,topology.kubernetes.io/region=us-east1,topology.kubernetes.io/zone=us-east1-d"
+    labels:
+      scheduler.io/jurisdiction: us
+      topology.kubernetes.io/region: us-east1
+      topology.kubernetes.io/zone: us-east1-d
   # --- Region 2: us-central1 (3 AZs) ---
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=us,topology.kubernetes.io/region=us-central1,topology.kubernetes.io/zone=us-central1-a"
+    labels:
+      scheduler.io/jurisdiction: us
+      topology.kubernetes.io/region: us-central1
+      topology.kubernetes.io/zone: us-central1-a
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=us,topology.kubernetes.io/region=us-central1,topology.kubernetes.io/zone=us-central1-b"
+    labels:
+      scheduler.io/jurisdiction: us
+      topology.kubernetes.io/region: us-central1
+      topology.kubernetes.io/zone: us-central1-b
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=us,topology.kubernetes.io/region=us-central1,topology.kubernetes.io/zone=us-central1-c"
+    labels:
+      scheduler.io/jurisdiction: us
+      topology.kubernetes.io/region: us-central1
+      topology.kubernetes.io/zone: us-central1-c
   # --- Region 3: us-west1 (3 AZs) ---
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=us,topology.kubernetes.io/region=us-west1,topology.kubernetes.io/zone=us-west1-a"
+    labels:
+      scheduler.io/jurisdiction: us
+      topology.kubernetes.io/region: us-west1
+      topology.kubernetes.io/zone: us-west1-a
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=us,topology.kubernetes.io/region=us-west1,topology.kubernetes.io/zone=us-west1-b"
+    labels:
+      scheduler.io/jurisdiction: us
+      topology.kubernetes.io/region: us-west1
+      topology.kubernetes.io/zone: us-west1-b
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=us,topology.kubernetes.io/region=us-west1,topology.kubernetes.io/zone=us-west1-c"
+    labels:
+      scheduler.io/jurisdiction: us
+      topology.kubernetes.io/region: us-west1
+      topology.kubernetes.io/zone: us-west1-c
   # ==================== EU SOVEREIGN JURISDICTION (2 Regions x 3 AZs) ====================
   # --- Region 4: europe-west1 (3 AZs) ---
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=eu,topology.kubernetes.io/region=europe-west1,topology.kubernetes.io/zone=europe-west1-b"
+    labels:
+      scheduler.io/jurisdiction: eu
+      topology.kubernetes.io/region: europe-west1
+      topology.kubernetes.io/zone: europe-west1-b
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=eu,topology.kubernetes.io/region=europe-west1,topology.kubernetes.io/zone=europe-west1-c"
+    labels:
+      scheduler.io/jurisdiction: eu
+      topology.kubernetes.io/region: europe-west1
+      topology.kubernetes.io/zone: europe-west1-c
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=eu,topology.kubernetes.io/region=europe-west1,topology.kubernetes.io/zone=europe-west1-d"
+    labels:
+      scheduler.io/jurisdiction: eu
+      topology.kubernetes.io/region: europe-west1
+      topology.kubernetes.io/zone: europe-west1-d
   # --- Region 5: europe-east1 (3 AZs) ---
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=eu,topology.kubernetes.io/region=europe-east1,topology.kubernetes.io/zone=europe-east1-b"
+    labels:
+      scheduler.io/jurisdiction: eu
+      topology.kubernetes.io/region: europe-east1
+      topology.kubernetes.io/zone: europe-east1-b
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=eu,topology.kubernetes.io/region=europe-east1,topology.kubernetes.io/zone=europe-east1-c"
+    labels:
+      scheduler.io/jurisdiction: eu
+      topology.kubernetes.io/region: europe-east1
+      topology.kubernetes.io/zone: europe-east1-c
   - role: worker
-    kubeadmConfigPatches:
-      - |
-        kind: JoinConfiguration
-        nodeRegistration:
-          kubeletExtraArgs:
-            node-labels: "topology.kubernetes.io/jurisdiction=eu,topology.kubernetes.io/region=europe-east1,topology.kubernetes.io/zone=europe-east1-d"
+    labels:
+      scheduler.io/jurisdiction: eu
+      topology.kubernetes.io/region: europe-east1
+      topology.kubernetes.io/zone: europe-east1-d

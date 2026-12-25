@@ -79,32 +79,74 @@ Once the Kubernetes cluster is deployed and `envoy-geo-lb` is port-forwarded (`k
 
 ## Local Kubernetes Deployment (`kind` — 5-Region Data Sovereignty)
 
-For full multi-region sovereign Kubernetes testing, install `kind`, `kubectl`, and `jq` (`brew install kind kubectl jq`).
-
 Hard jurisdictional boundaries:
 - **US Sovereign Pool**: `us-east1` → `us-central1` → `us-west1` *(never fails over to EU)*
 - **EU Sovereign Pool**: `europe-west1` → `europe-east1` *(never fails over to US / strict GDPR)*
-- Cross-border requests are rejected at ingress with **`HTTP 451 Unavailable For Legal Reasons`**.
+- Cross-border requests are rejected at ingress (`Status::permission_denied` over gRPC / `HTTP 451` via `ops-dashboard`).
+
+### 0. Install Prerequisites (macOS / Homebrew)
 
 ```bash
-# 1. Create the 5-region sovereign kind cluster
-kind create cluster --config deploy/k8s/kind-5region-sovereign-cluster.yaml
-kubectl get nodes -L topology.kubernetes.io/jurisdiction,topology.kubernetes.io/region
+brew install kind kubectl jq
+```
 
-# 2. Build & load all 7 microservice images into kind
+*(Ensure Docker / OrbStack is running before continuing.)*
+
+### 1. Create the 5-Region Sovereign `kind` Cluster
+
+Raise `inotify` limits inside the Docker/OrbStack Linux VM (required for 16 concurrent `kind` nodes):
+
+```bash
+docker run --rm --privileged --pid=host alpine sysctl -w fs.inotify.max_user_instances=8192 fs.inotify.max_user_watches=524288
+```
+
+Then create the 16-node cluster (1 control-plane + 15 AZ worker nodes):
+
+```bash
+kind create cluster --config deploy/k8s/kind-5region-sovereign-cluster.yaml
+kubectl config use-context kind-scheduler-sovereign-5region
+kubectl get nodes -L scheduler.io/jurisdiction,topology.kubernetes.io/region
+```
+
+### 2. Build & Load All 7 Microservice Images into `kind`
+
+```bash
 for svc in dispatch-worker deferred-forwarder scheduler-coordinator scheduler-node ingress-service recurring-engine ops-dashboard; do
   docker build --target "$svc" -t "${svc}:local" .
   kind load docker-image "${svc}:local" --name scheduler-sovereign-5region
 done
+```
 
-# 3. Deploy all 5 regions (full infra + services each) & Sovereign Envoy Geo-LB
+### 3. Deploy All 5 Regions & Sovereign Envoy Geo-LB
+
+> **Laptop sizing note**: The 5 `local-region-*` overlays automatically include [`deploy/k8s/environments/local-dev-sizing/kustomization.yaml`](deploy/k8s/environments/local-dev-sizing/kustomization.yaml) so all 5 sovereign regions (including 3-AZ `etcd` Raft, 3-AZ Redis Clusters, ScyllaDB, dual Kafka, MinIO, Envoy Delta-xDS, and all 7 Rust services) fit inside a ~12 GB laptop VM while production base manifests under `deploy/k8s/infra/` and `deploy/k8s/services/` keep full 3-AZ production sizing.
+
+```bash
 for env in local-region-us-east local-region-us-central local-region-us-west local-region-eu-west local-region-eu-east; do
   kubectl apply -k "deploy/k8s/environments/${env}"
 done
 kubectl apply -k deploy/k8s/geo-lb
+```
 
-# 4. Forward Envoy Geo-LB (:8088 / :9901) & test sovereign routing
-kubectl port-forward -n geo-edge svc/envoy-geo-lb 8088:8088 9901:9901 &
+Wait until `envoy-geo-lb` and `ops-dashboard` pods are `Running`:
+
+```bash
+kubectl get pods -n geo-edge
+kubectl get pods -n scheduler-us-east1
+kubectl get pods -n scheduler-eu-west1
+```
+
+### 4. Forward Envoy Geo-LB (`:8088` / `:9901`) & Test Sovereign Routing
+
+In one terminal:
+
+```bash
+kubectl port-forward -n geo-edge svc/envoy-geo-lb 8088:8088 9901:9901
+```
+
+In another terminal:
+
+```bash
 curl -i -H "x-client-jurisdiction: us" http://localhost:8088/api/v1/analytics/summary
 curl -i -H "x-client-jurisdiction: eu" http://localhost:8088/api/v1/analytics/summary
 ```

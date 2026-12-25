@@ -32,7 +32,7 @@ impl RegionEndpoints {
             coordinator_xds_url: format!("http://scheduler-coordinator.{dns}:18000"),
             envoy_shard_router_url: format!("http://envoy-shard-router.{dns}:15001"),
             envoy_shard_router_admin_url: format!("http://envoy-shard-router.{dns}:9901"),
-            scheduler_node_url: format!("http://scheduler-node-0.scheduler-node-headless.{dns}:50051"),
+            scheduler_node_url: format!("http://scheduler-node.{dns}:50051"),
             recurring_engine_url: format!("http://recurring-engine.{dns}:50053"),
             ops_dashboard_url: format!("http://ops-dashboard.{dns}:8090"),
             scylla_contact_point: format!("scylla-0.scylla-headless.{dns}:9042"),

@@ -232,7 +232,7 @@ pub fn idemp_key(tenant_id: &str, idempotency_key: &str) -> String {
 
 /// Builds the per-job terminal state barrier key (`job:term:<tenant>:<job_id>`).
 pub fn job_term_key(tenant_id: &str, job_id: &str) -> String {
-    format!("job:term:{tenant_id}:{job_id}")
+    format!("job:term:{{{tenant_id}:{job_id}}}")
 }
 
 /// Extracts the Redis Cluster hash tag (`{...}`) from a key, if present.
@@ -352,16 +352,27 @@ impl LeaseStore for RedisLeaseStore {
         let (is_cancelled, idemp_val, term_val): (bool, Option<String>, Option<String>) =
             match &self.backend {
                 RedisBackend::Cluster(c) => {
-                    let mut conn = c.clone();
-                    redis::pipe()
-                        .cmd("EXISTS")
-                        .arg(cancelled_key(tenant_id, job_id))
-                        .cmd("GET")
-                        .arg(idemp_key(tenant_id, idempotency_key))
-                        .cmd("GET")
-                        .arg(job_term_key(tenant_id, job_id))
-                        .query_async(&mut conn)
-                        .await?
+                    // Split `{tenant_id:job_id}` keys and `{tenant_id:idempotency_key}` across
+                    // concurrent 1-RTT futures so Redis Cluster never rejects CrossSlot pipelines.
+                    let mut conn1 = c.clone();
+                    let mut conn2 = c.clone();
+                    let fut_job = async move {
+                        redis::pipe()
+                            .cmd("EXISTS")
+                            .arg(cancelled_key(tenant_id, job_id))
+                            .cmd("GET")
+                            .arg(job_term_key(tenant_id, job_id))
+                            .query_async::<(bool, Option<String>)>(&mut conn1)
+                            .await
+                    };
+                    let fut_idemp = async move {
+                        redis::cmd("GET")
+                            .arg(idemp_key(tenant_id, idempotency_key))
+                            .query_async::<Option<String>>(&mut conn2)
+                            .await
+                    };
+                    let ((cancelled, term), idemp) = tokio::try_join!(fut_job, fut_idemp)?;
+                    (cancelled, idemp, term)
                 }
                 RedisBackend::Standalone(c) => {
                     let mut conn = c.clone();
@@ -494,20 +505,29 @@ impl LeaseStore for RedisLeaseStore {
         let val = format!("{terminal_status}:{fencing_token}");
         match &self.backend {
             RedisBackend::Cluster(c) => {
-                let mut conn = c.clone();
-                let _: () = redis::pipe()
-                    .cmd("SET")
-                    .arg(idemp_key(tenant_id, idempotency_key))
-                    .arg(&val)
-                    .arg("EX")
-                    .arg(retention_ttl_secs)
-                    .cmd("SET")
-                    .arg(job_term_key(tenant_id, job_id))
-                    .arg(&val)
-                    .arg("EX")
-                    .arg(retention_ttl_secs)
-                    .query_async(&mut conn)
-                    .await?;
+                // Execute the two different-slot writes concurrently in 1 RTT (CrossSlot-safe).
+                let mut conn1 = c.clone();
+                let mut conn2 = c.clone();
+                let val_clone = val.clone();
+                let fut_idemp = async move {
+                    redis::cmd("SET")
+                        .arg(idemp_key(tenant_id, idempotency_key))
+                        .arg(&val)
+                        .arg("EX")
+                        .arg(retention_ttl_secs)
+                        .query_async::<()>(&mut conn1)
+                        .await
+                };
+                let fut_job = async move {
+                    redis::cmd("SET")
+                        .arg(job_term_key(tenant_id, job_id))
+                        .arg(&val_clone)
+                        .arg("EX")
+                        .arg(retention_ttl_secs)
+                        .query_async::<()>(&mut conn2)
+                        .await
+                };
+                tokio::try_join!(fut_idemp, fut_job)?;
             }
             RedisBackend::Standalone(c) => {
                 let mut conn = c.clone();
@@ -575,18 +595,29 @@ impl LeaseStore for RedisLeaseStore {
             Option<String>,
         ) = match &self.backend {
             RedisBackend::Cluster(c) => {
-                let mut conn = c.clone();
-                redis::pipe()
-                    .cmd("EXISTS")
-                    .arg(cancelled_key(tenant_id, job_id))
-                    .cmd("EXISTS")
-                    .arg(lease_key(tenant_id, job_id))
-                    .cmd("GET")
-                    .arg(idemp_key(tenant_id, idempotency_key))
-                    .cmd("GET")
-                    .arg(job_term_key(tenant_id, job_id))
-                    .query_async(&mut conn)
-                    .await?
+                // Split `{tenant_id:job_id}` keys and `{tenant_id:idempotency_key}` across
+                // concurrent 1-RTT futures so Redis Cluster never rejects CrossSlot pipelines.
+                let mut conn1 = c.clone();
+                let mut conn2 = c.clone();
+                let fut_job = async move {
+                    redis::pipe()
+                        .cmd("EXISTS")
+                        .arg(cancelled_key(tenant_id, job_id))
+                        .cmd("EXISTS")
+                        .arg(lease_key(tenant_id, job_id))
+                        .cmd("GET")
+                        .arg(job_term_key(tenant_id, job_id))
+                        .query_async::<(bool, bool, Option<String>)>(&mut conn1)
+                        .await
+                };
+                let fut_idemp = async move {
+                    redis::cmd("GET")
+                        .arg(idemp_key(tenant_id, idempotency_key))
+                        .query_async::<Option<String>>(&mut conn2)
+                        .await
+                };
+                let ((cancelled, lease, term), idemp) = tokio::try_join!(fut_job, fut_idemp)?;
+                (cancelled, lease, idemp, term)
             }
             RedisBackend::Standalone(c) => {
                 let mut conn = c.clone();

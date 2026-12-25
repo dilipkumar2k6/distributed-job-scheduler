@@ -9,18 +9,23 @@ spec:
     spec:
       # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
       nodeSelector:
-        topology.kubernetes.io/jurisdiction: "__JURISDICTION__"
+        scheduler.io/jurisdiction: "__JURISDICTION__"
         topology.kubernetes.io/region: "__REGION__"
       restartPolicy: OnFailure
       containers:
         - name: init
           image: apache/kafka:3.8.0
+          env:
+            - name: REPLICATION_FACTOR
+              value: "3"
+            - name: MIN_INSYNC_REPLICAS
+              value: "2"
           command:
             - /bin/sh
             - -c
             - |
               for t in jobs.dispatch.tier1 jobs.dispatch.tier2 jobs.dispatch.tier0.deferred jobs.dispatch.tier1.deferred jobs.dispatch.tier2.deferred jobs.dlq.tier0 jobs.dlq.tier1 jobs.dlq.tier2 jobs.ingress.buffered jobs.recurring.project jobs.events.lifecycle; do
                 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-bulk-headless:9092 \
-                  --create --if-not-exists --topic "$t" --partitions 12 --replication-factor 3 \
-                  --config min.insync.replicas=2
+                  --create --if-not-exists --topic "$t" --partitions 12 --replication-factor "${REPLICATION_FACTOR:-3}" \
+                  --config "min.insync.replicas=${MIN_INSYNC_REPLICAS:-2}"
               done

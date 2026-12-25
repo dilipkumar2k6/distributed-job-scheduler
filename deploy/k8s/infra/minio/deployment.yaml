@@ -17,11 +17,11 @@ spec:
     spec:
       # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
       nodeSelector:
-        topology.kubernetes.io/jurisdiction: "__JURISDICTION__"
+        scheduler.io/jurisdiction: "__JURISDICTION__"
         topology.kubernetes.io/region: "__REGION__"
       containers:
         - name: minio
-          image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+          image: cgr.dev/chainguard/minio:latest
           args: ["server", "/data", "--console-address", ":9001"]
           env:
             - name: MINIO_ROOT_USER
@@ -69,3 +69,51 @@ spec:
         resources:
           requests:
             storage: 100Gi
+---
+# Purpose: One-shot bootstrap job creating the `scheduler-claim-check` bucket in regional MinIO.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: minio-bucket-init
+  namespace: scheduler
+spec:
+  template:
+    spec:
+      nodeSelector:
+        scheduler.io/jurisdiction: "__JURISDICTION__"
+        topology.kubernetes.io/region: "__REGION__"
+      restartPolicy: OnFailure
+      initContainers:
+        - name: create-bucket
+          image: cgr.dev/chainguard/minio-client:latest
+          env:
+            - name: MINIO_USER
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: root-user
+            - name: MINIO_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: root-password
+            - name: MC_HOST_local
+              value: "http://$(MINIO_USER):$(MINIO_PASS)@minio:9000"
+          args: ["mb", "--ignore-existing", "local/scheduler-claim-check"]
+      containers:
+        - name: set-policy
+          image: cgr.dev/chainguard/minio-client:latest
+          env:
+            - name: MINIO_USER
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: root-user
+            - name: MINIO_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: root-password
+            - name: MC_HOST_local
+              value: "http://$(MINIO_USER):$(MINIO_PASS)@minio:9000"
+          args: ["anonymous", "set", "public", "local/scheduler-claim-check"]

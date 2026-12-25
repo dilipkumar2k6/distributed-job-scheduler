@@ -39,9 +39,17 @@ fn encode_h2_cluster(name: &str, host: &str, port: u32) -> (String, Any) {
         },
     );
 
+    // Use STATIC (0) for literal IP endpoints (e.g. Kubernetes Pod IP) so Envoy connects
+    // directly without DNS lookup, and STRICT_DNS (2) for DNS hostnames (e.g. `scheduler-node`).
+    let cluster_type = if host.parse::<std::net::IpAddr>().is_ok() {
+        0 // STATIC
+    } else {
+        2 // STRICT_DNS
+    };
+
     let cluster = xds_pb::Cluster {
         name: name.to_string(),
-        r#type: 2, // STRICT_DNS
+        r#type: cluster_type,
         connect_timeout: Some(ProtoDuration {
             seconds: 1,
             nanos: 0,
@@ -87,10 +95,13 @@ pub fn build_cds_resources(xds: &XdsControlPlane) -> (u64, Vec<(String, Any)>) {
     let mut resources = Vec::with_capacity(owners.len() + 1);
     for (owner_id, endpoint) in owners {
         let cluster_name = format!("shard_node_{}", owner_id.replace('-', "_"));
-        let (host, port) = endpoint
+        let stripped = endpoint
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        let (host, port) = stripped
             .rsplit_once(':')
             .map(|(h, p)| (h.to_string(), p.parse::<u32>().unwrap_or(50051)))
-            .unwrap_or((endpoint, 50051));
+            .unwrap_or((stripped.to_string(), 50051));
         resources.push(encode_h2_cluster(&cluster_name, &host, port));
     }
     resources.push(encode_h2_cluster(

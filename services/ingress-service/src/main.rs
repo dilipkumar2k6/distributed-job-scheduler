@@ -53,7 +53,7 @@ struct Args {
     /// Optional Envoy Delta-xDS Smart-LB gRPC URL (e.g. `http://envoy-shard-router:15001`).
     #[arg(long, env = "ENVOY_XDS_ROUTER_URL", default_value = "")]
     envoy_xds_router_url: String,
-    #[arg(long, env = "SCHEDULER_NODE_PORT", default_value_t = 50051)]
+    #[arg(long, env = "SCHEDULER_NODE_GRPC_PORT", default_value_t = 50051)]
     scheduler_node_port: u16,
     #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:50050")]
     listen_addr: SocketAddr,

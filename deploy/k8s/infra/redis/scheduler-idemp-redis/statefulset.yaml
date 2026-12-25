@@ -17,7 +17,7 @@ spec:
     spec:
       # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
       nodeSelector:
-        topology.kubernetes.io/jurisdiction: "__JURISDICTION__"
+        scheduler.io/jurisdiction: "__JURISDICTION__"
         topology.kubernetes.io/region: "__REGION__"
       topologySpreadConstraints:
         - maxSkew: 1
@@ -34,12 +34,16 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           command:
             - /bin/sh
             - -c
             - |
               exec redis-server /etc/redis/redis.conf \
-                --cluster-announce-hostname "${POD_NAME}.scheduler-idemp-redis-headless"
+                --cluster-announce-hostname "${POD_NAME}.scheduler-idemp-redis-headless.${POD_NAMESPACE}.svc.cluster.local"
           ports:
             - name: client
               containerPort: 6379

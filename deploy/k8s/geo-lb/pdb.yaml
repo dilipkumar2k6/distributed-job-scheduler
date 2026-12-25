@@ -3,7 +3,7 @@ apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: envoy-geo-lb-pdb
-  namespace: scheduler-geo-lb
+  namespace: geo-edge
 spec:
   minAvailable: 2
   selector:

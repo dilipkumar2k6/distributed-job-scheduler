@@ -1,0 +1,257 @@
+# Shared Kustomize Component for local laptop `kind` 5-region deployments.
+# Scales down production 3-AZ resource requests & replica counts so all 5 sovereign
+# regions (3 US + 2 EU) + Envoy Geo-LB run simultaneously on a 12 GB laptop VM,
+# while leaving production base manifests (deploy/k8s/infra & deploy/k8s/services) untouched.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  # 1. Scale all Deployments & HPAs to 1 replica and compact requests for local kind
+  - target:
+      kind: Deployment
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+      - op: add
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests:
+            cpu: "10m"
+            memory: "16Mi"
+          limits:
+            cpu: "500m"
+            memory: "256Mi"
+
+  - target:
+      kind: HorizontalPodAutoscaler
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 1
+
+  # 2. Compact all StatefulSets by default (overridden below for Scylla, Kafka, etcd)
+  - target:
+      kind: StatefulSet
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+      - op: add
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests:
+            cpu: "10m"
+            memory: "32Mi"
+          limits:
+            cpu: "500m"
+            memory: "256Mi"
+
+  # 3. Preserve real 3-AZ etcd Raft quorum per region with laptop-friendly memory requests
+  - target:
+      kind: StatefulSet
+      name: etcd
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 3
+      - op: add
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests:
+            cpu: "10m"
+            memory: "32Mi"
+          limits:
+            cpu: "250m"
+            memory: "256Mi"
+
+  # 4. ScyllaDB local developer mode (256Mi per region, 1 node)
+  - target:
+      kind: StatefulSet
+      name: scylla
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+      - op: replace
+        path: /spec/template/spec/containers/0/args
+        value:
+          - "--seeds=scylla-0.scylla-headless"
+          - "--endpoint-snitch=GossipingPropertyFileSnitch"
+          - "--experimental-features=strongly-consistent-tables"
+          - "--api-address=127.0.0.1"
+          - "--smp=1"
+          - "--memory=256M"
+          - "--developer-mode=1"
+          - "--overprovisioned=1"
+      - op: add
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests:
+            cpu: "50m"
+            memory: "128Mi"
+          limits:
+            cpu: "1"
+            memory: "512Mi"
+      - op: add
+        path: /spec/template/spec/containers/1/resources
+        value:
+          requests:
+            cpu: "10m"
+            memory: "16Mi"
+          limits:
+            cpu: "200m"
+            memory: "128Mi"
+
+  # 5. Kafka KRaft single-broker local sizing (192Mi heap)
+  - target:
+      kind: StatefulSet
+      name: kafka-realtime
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+      - op: add
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests:
+            cpu: "25m"
+            memory: "128Mi"
+          limits:
+            cpu: "500m"
+            memory: "512Mi"
+      - op: replace
+        path: /spec/template/spec/containers/0/env/2/value
+        value: "0@kafka-realtime-0.kafka-realtime-headless:9093"
+      - op: replace
+        path: /spec/template/spec/containers/0/env/6/value
+        value: "1"
+      - op: replace
+        path: /spec/template/spec/containers/0/env/7/value
+        value: "1"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KAFKA_HEAP_OPTS
+          value: "-Xmx256M -Xms128M"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KAFKA_LOG_CLEANER_DEDUPE_BUFFER_SIZE
+          value: "8388608"
+
+  - target:
+      kind: StatefulSet
+      name: kafka-bulk
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+      - op: add
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests:
+            cpu: "25m"
+            memory: "128Mi"
+          limits:
+            cpu: "500m"
+            memory: "512Mi"
+      - op: replace
+        path: /spec/template/spec/containers/0/env/2/value
+        value: "0@kafka-bulk-0.kafka-bulk-headless:9093"
+      - op: replace
+        path: /spec/template/spec/containers/0/env/6/value
+        value: "1"
+      - op: replace
+        path: /spec/template/spec/containers/0/env/7/value
+        value: "1"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KAFKA_HEAP_OPTS
+          value: "-Xmx256M -Xms128M"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KAFKA_LOG_CLEANER_DEDUPE_BUFFER_SIZE
+          value: "8388608"
+
+  # 6. Match single-node ScyllaDB & Kafka RF=1 in bootstrap init jobs
+  - target:
+      kind: Job
+      name: cql-schema-init
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/env/1/value
+        value: "1"
+
+  - target:
+      kind: Job
+      name: kafka-realtime-topic-init
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/value
+        value: "1"
+      - op: replace
+        path: /spec/template/spec/containers/0/env/1/value
+        value: "1"
+
+  - target:
+      kind: Job
+      name: kafka-bulk-topic-init
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/value
+        value: "1"
+      - op: replace
+        path: /spec/template/spec/containers/0/env/1/value
+        value: "1"
+
+  # 7. Pass SCYLLA_REPLICATION_FACTOR=1 to Rust services running against single-node local ScyllaDB
+  - target:
+      kind: StatefulSet
+      name: scheduler-coordinator
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: SCYLLA_REPLICATION_FACTOR
+          value: "1"
+
+  - target:
+      kind: Deployment
+      name: "(ingress-service|ops-dashboard|recurring-engine|scheduler-node)"
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: SCYLLA_REPLICATION_FACTOR
+          value: "1"
+
+  # 8. Real 3-master (1 per AZ) Redis Clusters for local kind (~6Mi per pod)
+  - target:
+      kind: StatefulSet
+      name: "(scheduler-edge-redis|scheduler-idemp-redis|envoy-rls-redis)"
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 3
+      - op: add
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests:
+            cpu: "10m"
+            memory: "16Mi"
+          limits:
+            cpu: "200m"
+            memory: "128Mi"
+
+  - target:
+      kind: Job
+      name: "(scheduler-edge-redis-cluster-init|scheduler-idemp-redis-cluster-init|envoy-rls-redis-cluster-init)"
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/value
+        value: "0 1 2"
+      - op: replace
+        path: /spec/template/spec/containers/0/env/1/value
+        value: "0"

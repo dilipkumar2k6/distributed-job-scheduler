@@ -9,18 +9,23 @@ spec:
     spec:
       # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
       nodeSelector:
-        topology.kubernetes.io/jurisdiction: "__JURISDICTION__"
+        scheduler.io/jurisdiction: "__JURISDICTION__"
         topology.kubernetes.io/region: "__REGION__"
       restartPolicy: OnFailure
       containers:
         - name: init
           image: redis:7.4-alpine
+          env:
+            - name: REDIS_NODE_INDICES
+              value: "0 1 2 3 4 5"
+            - name: REDIS_CLUSTER_REPLICAS
+              value: "1"
           command:
             - /bin/sh
             - -c
             - |
               NODES=""
-              for i in 0 1 2 3 4 5; do
+              for i in ${REDIS_NODE_INDICES:-0 1 2 3 4 5}; do
                 HOST="scheduler-edge-redis-${i}.scheduler-edge-redis-headless"
                 until redis-cli -h "$HOST" -p 6379 ping | grep -q PONG; do
                   echo "Waiting for $HOST..."
@@ -32,5 +37,5 @@ spec:
                 echo "scheduler-edge-redis Cluster already initialized."
                 exit 0
               fi
-              echo "Creating 6-node scheduler-edge-redis Cluster (3 primaries + 3 replicas):$NODES"
-              redis-cli --cluster create $NODES --cluster-replicas 1 --cluster-yes
+              echo "Creating scheduler-edge-redis Cluster:$NODES (replicas=${REDIS_CLUSTER_REPLICAS:-1})"
+              redis-cli --cluster create $NODES --cluster-replicas "${REDIS_CLUSTER_REPLICAS:-1}" --cluster-yes

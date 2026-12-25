@@ -15,7 +15,7 @@ spec:
     spec:
       # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
       nodeSelector:
-        topology.kubernetes.io/jurisdiction: "__JURISDICTION__"
+        scheduler.io/jurisdiction: "__JURISDICTION__"
         topology.kubernetes.io/region: "__REGION__"
       containers:
         - name: mock-target

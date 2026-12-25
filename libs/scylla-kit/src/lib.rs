@@ -74,6 +74,30 @@ pub const SCHEMA_CQL: &[&str] = &[
         updated_at bigint,
         PRIMARY KEY ((tenant_id, virtual_shard_id))
     )"#,
+    r#"CREATE TABLE IF NOT EXISTS scheduler_strong.shard_tenants (
+        virtual_shard_id int,
+        tenant_id text,
+        PRIMARY KEY (virtual_shard_id, tenant_id)
+    )"#,
+    r#"CREATE TABLE IF NOT EXISTS scheduler_strong.recurring_job_definitions (
+        tenant_id text,
+        recurring_job_id text,
+        schedule_expr text,
+        overlap_policy text,
+        status text,
+        next_run_epoch_ms bigint,
+        last_projected_job_id text,
+        updated_at bigint,
+        PRIMARY KEY ((tenant_id), recurring_job_id)
+    )"#,
+    r#"CREATE TABLE IF NOT EXISTS scheduler_strong.recurring_job_index (
+        bucket text,
+        tenant_id text,
+        recurring_job_id text,
+        schedule_expr text,
+        updated_at bigint,
+        PRIMARY KEY (bucket, tenant_id, recurring_job_id)
+    )"#,
 ];
 
 /// Ingest path tag stored in `scheduled_jobs.ingest_mode` so the steady-state Loader
@@ -246,9 +270,15 @@ impl ScyllaShardStore {
 
     /// Idempotently creates both keyspaces and all canonical scheduler tables from [`SCHEMA_CQL`].
     pub async fn ensure_schema(&self) -> Result<()> {
+        // Respect SCYLLA_REPLICATION_FACTOR (default 3 for 3-AZ production; 1 for single-node local kind).
+        let rf = std::env::var("SCYLLA_REPLICATION_FACTOR").unwrap_or_else(|_| "3".to_string());
         // Apply keyspace and table DDL statements sequentially so tables see their parent keyspaces.
         for stmt in SCHEMA_CQL {
-            self.session.query_unpaged(*stmt, &[]).await?;
+            let rendered = stmt.replace(
+                "'replication_factor': 3",
+                &format!("'replication_factor': {}", rf),
+            );
+            self.session.query_unpaged(rendered, &[]).await?;
         }
         Ok(())
     }
@@ -431,11 +461,12 @@ impl ShardStore for ScyllaShardStore {
     }
 
     async fn list_tenants_for_shard(&self, virtual_shard_id: u32) -> Result<Vec<String>> {
-        // Recovery-only scan over `shard_progress` to discover tenants with checkpoints on this shard.
+        // Single-partition query on `scheduler_strong.shard_tenants` (ScyllaDB 2026.2 Per-Tablet Raft
+        // requires every strongly consistent query to target a single partition).
         let res = self
             .session
             .query_unpaged(
-                "SELECT tenant_id FROM scheduler_strong.shard_progress WHERE virtual_shard_id = ? ALLOW FILTERING",
+                "SELECT tenant_id FROM scheduler_strong.shard_tenants WHERE virtual_shard_id = ?",
                 (virtual_shard_id as i32,),
             )
             .await?;
@@ -506,30 +537,19 @@ impl ShardStore for ScyllaShardStore {
     }
 
     async fn list_shard_leases(&self, group_id: Option<&str>) -> Result<Vec<ShardLeaseRecord>> {
-        // Fetch all shard lease records and apply optional client-side `coordinator_group` filtering.
-        let res = self
-            .session
-            .query_unpaged(
-                "SELECT virtual_shard_id, coordinator_group, owner_node_id, owner_az, \
-                        fencing_token, lease_state, updated_at \
-                 FROM scheduler_strong.shard_leases",
-                &[],
-            )
-            .await?;
+        // ScyllaDB 2026.2 Strongly Consistent Tables (`consistency = 'global'`) strictly require
+        // single-partition queries; point-read each virtual shard in `0..num_shards`.
+        let num_shards: u32 = std::env::var("SCHEDULER_NUM_SHARDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64);
 
         let mut out = Vec::new();
-        for r in res.rows_typed::<(i32, String, String, String, i64, String, i64)>()? {
-            let (vsid, grp, owner, az, tok, state, upd) = r?;
-            if group_id.map(|g| g == grp).unwrap_or(true) {
-                out.push(ShardLeaseRecord {
-                    virtual_shard_id: vsid as u32,
-                    coordinator_group: grp,
-                    owner_node_id: owner,
-                    owner_az: az,
-                    fencing_token: tok as u64,
-                    lease_state: state,
-                    updated_at_ms: upd,
-                });
+        for vsid in 0..num_shards {
+            if let Some(rec) = self.get_shard_lease(vsid).await? {
+                if group_id.map(|g| g == rec.coordinator_group).unwrap_or(true) {
+                    out.push(rec);
+                }
             }
         }
         Ok(out)
@@ -596,6 +616,13 @@ impl ShardStore for ScyllaShardStore {
                 ),
             )
             .await?;
+        self.session
+            .query_unpaged(
+                "INSERT INTO scheduler_strong.shard_tenants (virtual_shard_id, tenant_id) \
+                 VALUES (?, ?)",
+                (rec.virtual_shard_id as i32, &rec.tenant_id),
+            )
+            .await?;
 
         Ok(true)
     }
@@ -614,15 +641,29 @@ impl ShardStore for ScyllaShardStore {
                 ),
             )
             .await?;
+        self.session
+            .query_unpaged(
+                "INSERT INTO scheduler_strong.recurring_job_index \
+                 (bucket, tenant_id, recurring_job_id, schedule_expr, updated_at) \
+                 VALUES ('all', ?, ?, ?, ?)",
+                (
+                    &row.tenant_id,
+                    &row.schedule_id,
+                    &row.payload_json,
+                    row.updated_at_ms,
+                ),
+            )
+            .await?;
         Ok(())
     }
 
     async fn list_recurring_definitions(&self) -> Result<Vec<RecurringDefinitionRow>> {
+        // Single-partition query (`bucket = 'all'`) compatible with ScyllaDB 2026.2 Per-Tablet Raft.
         let res = self
             .session
             .query_unpaged(
                 "SELECT tenant_id, recurring_job_id, schedule_expr, updated_at \
-                 FROM scheduler_strong.recurring_job_definitions",
+                 FROM scheduler_strong.recurring_job_index WHERE bucket = 'all'",
                 &[],
             )
             .await?;

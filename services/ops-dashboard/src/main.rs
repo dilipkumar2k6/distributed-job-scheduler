@@ -58,7 +58,7 @@ struct Args {
     s3_endpoint: String,
     #[arg(long, env = "S3_BUCKET", default_value = "scheduler-claim-check")]
     s3_bucket: String,
-    #[arg(long, env = "SCHEDULER_NODE_PORT", default_value_t = 50051)]
+    #[arg(long, env = "SCHEDULER_NODE_GRPC_PORT", default_value_t = 50051)]
     scheduler_node_port: u16,
     #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:8090")]
     listen_addr: SocketAddr,

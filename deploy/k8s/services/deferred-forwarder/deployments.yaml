@@ -19,11 +19,11 @@ spec:
     spec:
       # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
       nodeSelector:
-        topology.kubernetes.io/jurisdiction: "__JURISDICTION__"
+        scheduler.io/jurisdiction: "__JURISDICTION__"
         topology.kubernetes.io/region: "__REGION__"
       containers:
         - name: deferred-forwarder
-          image: scheduler/deferred-forwarder:local
+          image: deferred-forwarder:local
           env:
             - name: WORKER_TIER
               value: "tier0"
@@ -63,11 +63,11 @@ spec:
     spec:
       # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
       nodeSelector:
-        topology.kubernetes.io/jurisdiction: "__JURISDICTION__"
+        scheduler.io/jurisdiction: "__JURISDICTION__"
         topology.kubernetes.io/region: "__REGION__"
       containers:
         - name: deferred-forwarder
-          image: scheduler/deferred-forwarder:local
+          image: deferred-forwarder:local
           env:
             - name: WORKER_TIER
               value: "tier1"
@@ -107,11 +107,11 @@ spec:
     spec:
       # Overridden per region via `op: replace` in environments/<region>/kustomization.yaml
       nodeSelector:
-        topology.kubernetes.io/jurisdiction: "__JURISDICTION__"
+        scheduler.io/jurisdiction: "__JURISDICTION__"
         topology.kubernetes.io/region: "__REGION__"
       containers:
         - name: deferred-forwarder
-          image: scheduler/deferred-forwarder:local
+          image: deferred-forwarder:local
           env:
             - name: WORKER_TIER
               value: "tier2"

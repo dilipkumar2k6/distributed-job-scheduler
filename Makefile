@@ -21,7 +21,7 @@ build-images:
 ## Provision 5-region, 15-AZ sovereign kind cluster (3 US + 2 EU regions, 3 AZs each)
 k8s-up:
 	kind create cluster --config deploy/k8s/kind-5region-sovereign-cluster.yaml || true
-	kubectl get nodes -L topology.kubernetes.io/jurisdiction,topology.kubernetes.io/region,topology.kubernetes.io/zone
+	kubectl get nodes -L scheduler.io/jurisdiction,topology.kubernetes.io/region,topology.kubernetes.io/zone
 
 ## Load all 7 images into kind and deploy all 5 sovereign regions + Envoy Geo-LB
 deploy-all: build-images

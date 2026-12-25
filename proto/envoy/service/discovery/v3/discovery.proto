@@ -135,7 +135,7 @@ message ExplicitHttpConfig {
 }
 
 message HttpProtocolOptions {
-  ExplicitHttpConfig explicit_http_config = 4;
+  ExplicitHttpConfig explicit_http_config = 3;
 }
 
 message Cluster {
@@ -144,5 +144,5 @@ message Cluster {
   google.protobuf.Duration connect_timeout = 4;
   uint32 lb_policy = 6; // 0 = ROUND_ROBIN
   ClusterLoadAssignment load_assignment = 33;
-  map<string, google.protobuf.Any> typed_extension_protocol_options = 46;
+  map<string, google.protobuf.Any> typed_extension_protocol_options = 36;
 }

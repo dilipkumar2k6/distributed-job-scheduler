@@ -13,6 +13,8 @@ resources:
   - ../../services/recurring-engine
   - ../../services/ops-dashboard
   - ../../observability
+components:
+  - ../local-dev-sizing
 patches:
   - target:
       kind: Deployment
@@ -20,7 +22,7 @@ patches:
       - op: replace
         path: /spec/template/spec/nodeSelector
         value:
-          topology.kubernetes.io/jurisdiction: us
+          scheduler.io/jurisdiction: us
           topology.kubernetes.io/region: us-west1
   - target:
       kind: StatefulSet
@@ -28,7 +30,7 @@ patches:
       - op: replace
         path: /spec/template/spec/nodeSelector
         value:
-          topology.kubernetes.io/jurisdiction: us
+          scheduler.io/jurisdiction: us
           topology.kubernetes.io/region: us-west1
   - target:
       kind: Job
@@ -36,7 +38,7 @@ patches:
       - op: replace
         path: /spec/template/spec/nodeSelector
         value:
-          topology.kubernetes.io/jurisdiction: us
+          scheduler.io/jurisdiction: us
           topology.kubernetes.io/region: us-west1
   - target:
       kind: Deployment
