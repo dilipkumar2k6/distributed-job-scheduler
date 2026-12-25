@@ -1,9 +1,12 @@
-//! Cache-line-aligned Hierarchical Timing Wheel for sub-second and rolling-horizon scheduling.
+//! Cache-line-aligned **Lean 2-Tier Hierarchical Timing Wheel** for sub-second and
+//! 60-minute rolling-horizon scheduling.
 //!
-//! Uses a 2-tier hot dispatch structure — **Wheel 0** (`100 × 10ms` for Tier 0 precision)
-//! and **Wheel 1** (`60 × 1s` for standard dispatch) — fed by **Wheel 2** (`60 × 1m`
-//! rolling 1-hour horizon) via lock-free bucket detach and chunked cascade, with dormant
-//! Wheel 3 (`24 × 1h`) and Wheel 4 (`30 × 1d`) expansion hooks.
+//! Aligns with `docs/Planet_Scale_Distributed_Job_Scheduler.md` Section 7:
+//! - **Wheel 0**: `100 × 10ms` (`1 second`) for Priority Tier 0 sub-second precision (`P99 < 20ms`).
+//! - **Wheel 1**: `3,600 × 1s` (`60 minutes`) covering 100% of the 30-minute in-memory staging
+//!   horizon with 2× headroom and a single-hop `Wheel 1 → Wheel 0` cascade at `T - 1s`.
+//! - Long-horizon jobs (`> 30m` up to `30d`) stay on ScyllaDB NVMe until pulled into `Wheel 1`
+//!   by each node's in-process Band 4 Frontier Loader.
 
 use common_types::{PriorityTier, TaskExecutionEnvelope};
 use dashmap::{DashMap, DashSet};
@@ -46,18 +49,21 @@ pub struct StagedTask {
     pub envelope: TaskExecutionEnvelope,
 }
 
-/// Lean Production Hierarchical Timing Wheel:
-/// - **Wheel 0**: 100 × 10ms buckets (Tier 0 sub-second precision, P99 < 20ms)
-/// - **Wheel 1**: 60 × 1s buckets (active dispatch second wheel)
-/// - **Wheel 2**: 60 × 1m buckets (1-hour rolling horizon, lock-free detach & chunked cascade)
-/// - **Wheel 3 / Wheel 4**: Dormant horizon expansion hooks (24×1h / 30×1d)
+/// Number of `10ms` buckets in **Wheel 0** (`100 × 10ms = 1 second`).
+pub const WHEEL0_BUCKETS: usize = 100;
+/// Number of `1s` buckets in **Wheel 1** (`3,600 × 1s = 60 minutes`, 2× the 30m staging window).
+pub const WHEEL1_BUCKETS: usize = 3_600;
+
+/// Lean 2-Tier Production Hierarchical Timing Wheel:
+/// - **Wheel 0**: `100 × 10ms` buckets (`1s`, **Tier 0 express lane**, `P99 < 20ms`)
+/// - **Wheel 1**: `3,600 × 1s` buckets (`60m` rolling horizon), each partitioned into 3 per-tier
+///   sub-buckets (`[Tier0, Tier1, Tier2]`) so:
+///   - `T - 1s` cascade detaches **only `Tier 0`** in $O(1)$ (`< 50ns`) without touching Tier 1/2
+///   - `100ms` ticks pop **only `Tier 1`**
+///   - `1s` ticks pop **only `Tier 2`**
 pub struct HierarchicalTimingWheel {
     wheel0_10ms: Vec<Mutex<Vec<CompactTaskEntry>>>,
-    wheel1_1s: Vec<Mutex<Vec<CompactTaskEntry>>>,
-    wheel2_1m: Vec<Mutex<Vec<CompactTaskEntry>>>,
-    /// Dormant horizon expansion hooks (Wheel 3: 24×1h, Wheel 4: 30×1d).
-    wheel3_1h_hook: Vec<Mutex<Vec<CompactTaskEntry>>>,
-    wheel4_1d_hook: Vec<Mutex<Vec<CompactTaskEntry>>>,
+    wheel1_1s: Vec<[Mutex<Vec<CompactTaskEntry>>; 3]>,
     /// Per-shard `DashSet<job_id>` for O(1) `insert_if_absent()` dedup across Push & Loader.
     dedup_by_shard: DashMap<u32, Arc<DashSet<String>>>,
     /// Side storage for full envelopes keyed by monotonic `payload_slot`.
@@ -74,14 +80,14 @@ impl Default for HierarchicalTimingWheel {
 }
 
 impl HierarchicalTimingWheel {
-    /// Allocates all timing wheel buckets and concurrent dedup/payload side tables.
+    /// Allocates both timing wheel rings (`Wheel 0: 100×10ms`, `Wheel 1: 3,600×1s×3 tiers`)
+    /// and concurrent dedup/payload side tables.
     pub fn new() -> Self {
         Self {
-            wheel0_10ms: (0..100).map(|_| Mutex::new(Vec::new())).collect(),
-            wheel1_1s: (0..60).map(|_| Mutex::new(Vec::new())).collect(),
-            wheel2_1m: (0..60).map(|_| Mutex::new(Vec::new())).collect(),
-            wheel3_1h_hook: (0..24).map(|_| Mutex::new(Vec::new())).collect(),
-            wheel4_1d_hook: (0..30).map(|_| Mutex::new(Vec::new())).collect(),
+            wheel0_10ms: (0..WHEEL0_BUCKETS).map(|_| Mutex::new(Vec::new())).collect(),
+            wheel1_1s: (0..WHEEL1_BUCKETS)
+                .map(|_| [Mutex::new(Vec::new()), Mutex::new(Vec::new()), Mutex::new(Vec::new())])
+                .collect(),
             dedup_by_shard: DashMap::new(),
             payloads: DashMap::new(),
             job_to_slot: DashMap::new(),
@@ -138,27 +144,22 @@ impl HierarchicalTimingWheel {
         true
     }
 
-    /// Routes a compact entry to the finest wheel tier covering `scheduled_epoch_ms - now_ms`.
+    /// Routes a compact entry to the appropriate wheel tier (`Wheel 0` or `Wheel 1`).
     /// Uses `div_euclid`/`rem_euclid` so negative/edge timestamps still map to valid `[0, N)` indices.
     fn place_entry(&self, entry: CompactTaskEntry, now_ms: i64) {
         let delta_ms = entry.scheduled_epoch_ms - now_ms;
-        // Tier 0 tasks due within 1s go to Wheel 0 (10ms buckets, 100 slots = 1s span)
-        // for sub-20ms P99 dispatch accuracy; all other <60s tasks go to Wheel 1 (1s buckets).
+        // Tier 0 tasks due within 1s go straight to Wheel 0 (`100 × 10ms = 1s`) for sub-20ms P99
+        // dispatch accuracy; all other staged tasks (up to the 60m Wheel 1 horizon) go directly
+        // into Wheel 1 (`3,600 × 1s`).
         if entry.priority_tier == 0 && delta_ms < 1_000 {
-            let idx = (entry.scheduled_epoch_ms.div_euclid(10)).rem_euclid(100) as usize;
+            let idx = (entry.scheduled_epoch_ms.div_euclid(10)).rem_euclid(WHEEL0_BUCKETS as i64)
+                as usize;
             self.wheel0_10ms[idx].lock().push(entry);
-        } else if delta_ms < 60_000 {
-            let idx = (entry.scheduled_epoch_ms.div_euclid(1_000)).rem_euclid(60) as usize;
-            self.wheel1_1s[idx].lock().push(entry);
-        } else if delta_ms < 3_600_000 {
-            let idx = (entry.scheduled_epoch_ms.div_euclid(60_000)).rem_euclid(60) as usize;
-            self.wheel2_1m[idx].lock().push(entry);
-        } else if delta_ms < 86_400_000 {
-            let idx = (entry.scheduled_epoch_ms.div_euclid(3_600_000)).rem_euclid(24) as usize;
-            self.wheel3_1h_hook[idx].lock().push(entry);
         } else {
-            let idx = (entry.scheduled_epoch_ms.div_euclid(86_400_000)).rem_euclid(30) as usize;
-            self.wheel4_1d_hook[idx].lock().push(entry);
+            let idx = (entry.scheduled_epoch_ms.div_euclid(1_000))
+                .rem_euclid(WHEEL1_BUCKETS as i64) as usize;
+            let tier_idx = usize::from(entry.priority_tier.min(2));
+            self.wheel1_1s[idx][tier_idx].lock().push(entry);
         }
     }
 
@@ -177,44 +178,86 @@ impl HierarchicalTimingWheel {
         false
     }
 
-    /// Lock-free bucket detach + chunked cascade (`chunk_size` = 1,000) from Wheel 2 (1m)
-    /// into Wheel 1 (1s) / Wheel 0 (10ms) without holding the Wheel 2 bucket lock during redistribution.
-    pub fn cascade_wheel2_bucket(&self, minute_slot: usize, now_ms: i64, chunk_size: usize) -> usize {
-        // Detach the entire minute bucket with O(1) `mem::take` so producers staging new
-        // tasks into Wheel 2 are never blocked while we redistribute entries in chunks.
-        let detached: Vec<CompactTaskEntry> = {
-            let mut guard = self.wheel2_1m[minute_slot % 60].lock();
-            std::mem::take(&mut *guard)
-        };
+    /// True $O(1)$ (`< 50ns`) detachment of **only the Tier-0 sub-bucket** in `Wheel 1[second_slot]`.
+    /// Tier 1 and Tier 2 sub-buckets are never locked or scanned.
+    pub fn detach_wheel1_tier0_bucket(&self, second_slot: usize) -> Vec<CompactTaskEntry> {
+        let mut guard = self.wheel1_1s[second_slot % WHEEL1_BUCKETS][0].lock();
+        std::mem::take(&mut *guard)
+    }
 
-        // Process in bounded chunks and group by destination bucket to minimize lock
-        // acquisitions on Wheel 0 / Wheel 1 during high-volume minute rollovers.
+    /// Inserts a chunk of detached Tier-0 entries into `Wheel 0` (`100 × 10ms`) using striped
+    /// per-bucket locking (one lock acquisition per destination `10ms` bucket).
+    /// Invoked concurrently by [`crate::cascade_pool::CascadeWorkerPool`] background workers.
+    pub fn insert_wheel0_chunk(&self, entries: &[CompactTaskEntry]) -> usize {
+        let mut grouped_w0: HashMap<usize, Vec<CompactTaskEntry>> = HashMap::new();
+        let mut moved = 0usize;
+        for &entry in entries {
+            if !self.payloads.contains_key(&entry.payload_slot) {
+                continue; // Already cancelled/evicted
+            }
+            let idx = (entry.scheduled_epoch_ms.div_euclid(10)).rem_euclid(WHEEL0_BUCKETS as i64)
+                as usize;
+            grouped_w0.entry(idx).or_default().push(entry);
+            moved += 1;
+        }
+        for (idx, mut batch) in grouped_w0 {
+            self.wheel0_10ms[idx].lock().append(&mut batch);
+        }
+        moved
+    }
+
+    /// Synchronous single-hop cascade helper (`Wheel 1 [Tier 0]` -> `Wheel 0 [10ms]`) in
+    /// `chunk_size` batches. Tier 1 and Tier 2 sub-buckets are never touched.
+    pub fn cascade_wheel1_to_wheel0(&self, second_slot: usize, _now_ms: i64, chunk_size: usize) -> usize {
+        let detached = self.detach_wheel1_tier0_bucket(second_slot);
         let mut cascaded = 0usize;
         for chunk in detached.chunks(chunk_size.max(1)) {
-            let mut grouped_w1: HashMap<usize, Vec<CompactTaskEntry>> = HashMap::new();
-            let mut grouped_w0: HashMap<usize, Vec<CompactTaskEntry>> = HashMap::new();
-            for &entry in chunk {
-                if !self.payloads.contains_key(&entry.payload_slot) {
-                    continue; // Already cancelled/evicted
-                }
-                if entry.priority_tier == 0 && entry.scheduled_epoch_ms - now_ms < 1_000 {
-                    let idx = (entry.scheduled_epoch_ms.div_euclid(10)).rem_euclid(100) as usize;
-                    grouped_w0.entry(idx).or_default().push(entry);
-                } else {
-                    let idx = (entry.scheduled_epoch_ms.div_euclid(1_000)).rem_euclid(60) as usize;
-                    grouped_w1.entry(idx).or_default().push(entry);
-                }
-                cascaded += 1;
-            }
-            // Flush grouped batches into destination Wheel 0 / Wheel 1 buckets with one lock per bucket.
-            for (idx, mut batch) in grouped_w0 {
-                self.wheel0_10ms[idx].lock().append(&mut batch);
-            }
-            for (idx, mut batch) in grouped_w1 {
-                self.wheel1_1s[idx].lock().append(&mut batch);
-            }
+            cascaded += self.insert_wheel0_chunk(chunk);
         }
         cascaded
+    }
+
+    /// O(1) single-slot pop of due tasks (`scheduled_epoch_ms <= now_ms`) from **Wheel 1**
+    /// (`3,600 × 1s`). When `tier_filter` is `Some(tier_u8)` (e.g. `Some(1)` on `100ms` ticks,
+    /// `Some(2)` on `1s` ticks), ONLY that tier's sub-bucket is locked and popped; `None` pops
+    /// remaining due entries across all 3 tier sub-buckets for that slot.
+    pub fn pop_due_wheel1_slot(
+        &self,
+        second_slot: usize,
+        now_ms: i64,
+        tier_filter: Option<u8>,
+    ) -> Vec<StagedTask> {
+        let mut due = Vec::new();
+        let slot = &self.wheel1_1s[second_slot % WHEEL1_BUCKETS];
+        let range = match tier_filter {
+            Some(t) => {
+                let idx = usize::from(t.min(2));
+                idx..=idx
+            }
+            None => 0..=2,
+        };
+        for tier_idx in range {
+            let mut guard = slot[tier_idx].lock();
+            if guard.is_empty() {
+                continue;
+            }
+            let mut remaining = Vec::new();
+            for entry in guard.drain(..) {
+                if entry.scheduled_epoch_ms <= now_ms {
+                    if let Some((_, task)) = self.payloads.remove(&entry.payload_slot) {
+                        self.job_to_slot.remove(&task.envelope.job_id);
+                        if let Some(dedup) = self.dedup_by_shard.get(&task.virtual_shard_id) {
+                            dedup.remove(&task.envelope.job_id);
+                        }
+                        due.push(task);
+                    }
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            *guard = remaining;
+        }
+        due
     }
 
     /// Pops all due tasks (`scheduled_epoch_ms <= now_ms`) from **Wheel 0** (10ms Tier 0 wheel).
@@ -248,33 +291,32 @@ impl HierarchicalTimingWheel {
         due
     }
 
-    /// Pops all due tasks (`scheduled_epoch_ms <= now_ms`) from **Wheel 1** (1s dispatch wheel).
+    /// Pops all due tasks (`scheduled_epoch_ms <= now_ms`) from **Wheel 1** (`3,600 × 1s` dispatch wheel).
     pub fn pop_due_wheel1(&self, now_ms: i64) -> Vec<StagedTask> {
-        // Scan all 60 × 1s buckets, popping entries with `scheduled_epoch_ms <= now_ms`
-        // and retaining future entries in place.
+        // Full catch-up scan across all 3,600 × 1s slots (used by handoff & time-jump tests).
         let mut due = Vec::new();
-        for bucket in &self.wheel1_1s {
-            let mut guard = bucket.lock();
-            if guard.is_empty() {
-                continue;
-            }
-            let mut remaining = Vec::new();
-            for entry in guard.drain(..) {
-                if entry.scheduled_epoch_ms <= now_ms {
-                    // If `payloads.remove` returns None, the job was already evicted via
-                    // Phase 2 cancellation — silently discard the tombstone entry.
-                    if let Some((_, task)) = self.payloads.remove(&entry.payload_slot) {
-                        self.job_to_slot.remove(&task.envelope.job_id);
-                        if let Some(dedup) = self.dedup_by_shard.get(&task.virtual_shard_id) {
-                            dedup.remove(&task.envelope.job_id);
-                        }
-                        due.push(task);
-                    }
-                } else {
-                    remaining.push(entry);
+        for slot in &self.wheel1_1s {
+            for bucket in slot {
+                let mut guard = bucket.lock();
+                if guard.is_empty() {
+                    continue;
                 }
+                let mut remaining = Vec::new();
+                for entry in guard.drain(..) {
+                    if entry.scheduled_epoch_ms <= now_ms {
+                        if let Some((_, task)) = self.payloads.remove(&entry.payload_slot) {
+                            self.job_to_slot.remove(&task.envelope.job_id);
+                            if let Some(dedup) = self.dedup_by_shard.get(&task.virtual_shard_id) {
+                                dedup.remove(&task.envelope.job_id);
+                            }
+                            due.push(task);
+                        }
+                    } else {
+                        remaining.push(entry);
+                    }
+                }
+                *guard = remaining;
             }
-            *guard = remaining;
         }
         due
     }
@@ -349,9 +391,13 @@ mod tests {
         // Duplicate rejected
         assert!(!wheel.insert_if_absent(mk_task("j_t0", PriorityTier::Tier0, now + 250), now));
 
-        // Tier 1 due in 2 minutes -> Wheel 2
+        // Tier 1 due in 2 minutes -> directly into Wheel 1 (3,600 × 1s = 60m horizon)
         let two_min = now + 120_000;
-        assert!(wheel.insert_if_absent(mk_task("j_w2", PriorityTier::Tier1, two_min), now));
+        assert!(wheel.insert_if_absent(mk_task("j_w1_2m", PriorityTier::Tier1, two_min), now));
+
+        // Tier 0 due in 2 minutes + 340ms -> Wheel 1 now, then single-hop cascade into Wheel 0 at T-1s
+        let two_min_t0 = now + 120_340;
+        assert!(wheel.insert_if_absent(mk_task("j_t0_2m", PriorityTier::Tier0, two_min_t0), now));
 
         // Cancelled task evicted before firing
         assert!(wheel.insert_if_absent(mk_task("j_cancel", PriorityTier::Tier0, now + 100), now));
@@ -362,11 +408,53 @@ mod tests {
         assert_eq!(fired_w0.len(), 1);
         assert_eq!(fired_w0[0].envelope.job_id, "j_t0");
 
-        // Cascade Wheel 2 bucket into Wheel 1, then pop at two_min
-        let min_slot = (two_min.div_euclid(60_000)).rem_euclid(60) as usize;
-        assert_eq!(wheel.cascade_wheel2_bucket(min_slot, two_min - 5_000, 1_000), 1);
+        // Single-hop cascade of Tier 0 task from Wheel 1 -> Wheel 0 at T-1s
+        let sec_slot = (two_min_t0.div_euclid(1_000)).rem_euclid(WHEEL1_BUCKETS as i64) as usize;
+        assert_eq!(
+            wheel.cascade_wheel1_to_wheel0(sec_slot, two_min_t0 - 500, 1_000),
+            1
+        );
+        let fired_w0_cascaded = wheel.pop_due_wheel0(two_min_t0);
+        assert_eq!(fired_w0_cascaded.len(), 1);
+        assert_eq!(fired_w0_cascaded[0].envelope.job_id, "j_t0_2m");
+
+        // Tier 1 task stays in Wheel 1 and fires directly at two_min (no Wheel 2 needed!)
         let fired_w1 = wheel.pop_due_wheel1(two_min);
         assert_eq!(fired_w1.len(), 1);
-        assert_eq!(fired_w1[0].envelope.job_id, "j_w2");
+        assert_eq!(fired_w1[0].envelope.job_id, "j_w1_2m");
+    }
+
+    #[test]
+    fn tiered_slot_pop_separates_tier1_100ms_and_tier2_1s_cadences() {
+        let wheel = HierarchicalTimingWheel::new();
+        let now = 1_700_000_000_000_i64;
+        let target_sec_ms = now + 5_000;
+        let slot = (target_sec_ms.div_euclid(1_000)).rem_euclid(WHEEL1_BUCKETS as i64) as usize;
+
+        // Stage Tier 0 (+5.25s), Tier 1 (+5.10s), and Tier 2 (+5.00s) into the same Wheel 1 slot.
+        assert!(wheel.insert_if_absent(mk_task("t0_5s", PriorityTier::Tier0, target_sec_ms + 250), now));
+        assert!(wheel.insert_if_absent(mk_task("t1_5s", PriorityTier::Tier1, target_sec_ms + 100), now));
+        assert!(wheel.insert_if_absent(mk_task("t2_5s", PriorityTier::Tier2, target_sec_ms), now));
+
+        // At T - 1s, cascade moves ONLY Tier 0 into Wheel 0; Tier 1 & Tier 2 stay in Wheel 1.
+        assert_eq!(
+            wheel.cascade_wheel1_to_wheel0(slot, target_sec_ms - 500, 1_000),
+            1
+        );
+
+        // On 100ms tick at target_sec_ms + 100ms, Tier 1 pops while Tier 2 remains for the 1s tick.
+        let t1 = wheel.pop_due_wheel1_slot(slot, target_sec_ms + 100, Some(1));
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t1[0].envelope.job_id, "t1_5s");
+
+        // On 10ms tick at target_sec_ms + 250ms, cascaded Tier 0 pops from Wheel 0.
+        let t0 = wheel.pop_due_wheel0(target_sec_ms + 250);
+        assert_eq!(t0.len(), 1);
+        assert_eq!(t0[0].envelope.job_id, "t0_5s");
+
+        // On 1s tick at target_sec_ms + 1000ms, Tier 2 pops from Wheel 1.
+        let t2 = wheel.pop_due_wheel1_slot(slot, target_sec_ms + 1_000, None);
+        assert_eq!(t2.len(), 1);
+        assert_eq!(t2[0].envelope.job_id, "t2_5s");
     }
 }

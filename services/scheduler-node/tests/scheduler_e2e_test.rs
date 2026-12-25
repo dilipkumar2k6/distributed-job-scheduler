@@ -341,12 +341,9 @@ async fn e2e_all_six_stages_coordinator_scheduler_redis_kafka_worker() {
     assert_eq!(scan_rep.skipped_cancelled, 1);
     assert!(scan_rep.pages_fetched >= 4); // page_limit=2 across 8 rows
 
-    // Cascade Wheel 2 minute bucket into Wheel 1 cleanly
-    let w2_slot = (frontier_start.div_euclid(60_000)).rem_euclid(60) as usize;
-    let cascaded = node_a
-        .wheel
-        .cascade_wheel2_bucket(w2_slot, frontier_start - 5_000, 1_000);
-    assert_eq!(cascaded, 5);
+    // All 5 ColdScan frontier rows land directly in Wheel 1 (3,600 × 1s = 60m horizon);
+    // no Wheel 2 minute-to-second cascade is needed!
+    assert!(node_a.wheel.staged_count() >= 5);
 
     // -------------------------------------------------------------------------
     // STAGE 4: Wheel 0/1 Dispatch + Recurring Baton + Worker Redis Exec + LWT Watermark

@@ -5,6 +5,9 @@
 //! checkpoints per-tenant shard progress to ScyllaDB via Paxos LWT (`IF lease_fencing_token <= τ`).
 
 use crate::shard_table::ShardTable;
+use crate::wfq_drf::{
+    WfqDrfShaper, DEFAULT_MAX_DEFERRAL_BYTES_PER_TENANT, DEFAULT_TICK_BYTE_CAPACITY,
+};
 use crate::wheel::StagedTask;
 use anyhow::Result;
 use chrono::Utc;
@@ -28,62 +31,77 @@ pub struct DispatchReport {
 
 /// Dispatches due tasks from the timing wheel to Kafka (`jobs.dispatch.<tier>`) with:
 /// - `x-shard-fencing-token: τ` header (fencing downstream against zombie schedulers)
-/// - Per-tenant fair-share WFQ shaper (`max_per_tenant_per_tick`)
+/// - Upstream WFQ + DRF fair-share shaper with bounded per-tenant FIFO deferral queues
 /// - Async recurring baton pass to `jobs.recurring.project`
-/// - `500ms` ScyllaDB Paxos LWT watermark checkpointing (`IF lease_fencing_token <= τ`)
+/// - `500ms` ScyllaDB Paxos LWT watermark checkpointing with crash-safe deferral holdback
 pub struct Dispatcher {
     shard_table: Arc<ShardTable>,
     store: Arc<dyn ShardStore>,
     producer: Arc<dyn DispatchProducer>,
-    max_per_tenant_per_tick: usize,
+    wfq_drf: Arc<WfqDrfShaper>,
     /// Tracks latest dispatched `(scheduled_epoch_ms, job_id, fencing_token)` per `(tenant_id, shard_id)`.
     pending_watermarks: Mutex<HashMap<(String, u32), (i64, String, u64)>>,
 }
 
 impl Dispatcher {
-    /// Creates a dispatcher enforcing `max_per_tenant_per_tick` WFQ shaping (clamped to >= 1).
+    /// Creates a dispatcher enforcing WFQ + DRF shaping (`max_per_tenant_per_tick` clamped >= 1).
     pub fn new(
         shard_table: Arc<ShardTable>,
         store: Arc<dyn ShardStore>,
         producer: Arc<dyn DispatchProducer>,
         max_per_tenant_per_tick: usize,
     ) -> Self {
+        let per_tenant = max_per_tenant_per_tick.max(1);
+        let total_cap = per_tenant.saturating_mul(4).max(per_tenant);
         Self {
             shard_table,
             store,
             producer,
-            max_per_tenant_per_tick: max_per_tenant_per_tick.max(1),
+            wfq_drf: Arc::new(WfqDrfShaper::new(
+                total_cap,
+                per_tenant,
+                DEFAULT_TICK_BYTE_CAPACITY,
+                DEFAULT_MAX_DEFERRAL_BYTES_PER_TENANT,
+            )),
             pending_watermarks: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Dispatches due tasks, returning `(report, deferred_tasks_to_requeue_next_tick)`.
+    /// Configures WFQ/DRF weight `w_i` for a tenant (e.g. `gold = 3.0`, `bronze = 1.0`).
+    pub fn set_tenant_weight(&self, tenant_id: impl Into<String>, weight: f64) {
+        self.wfq_drf.set_tenant_weight(tenant_id, weight);
+    }
+
+    /// Exposes the underlying [`WfqDrfShaper`] for Loader backpressure checks and telemetry.
+    pub fn wfq_drf(&self) -> &Arc<WfqDrfShaper> {
+        &self.wfq_drf
+    }
+
+    /// Dispatches due + previously WFQ-deferred tasks in DRF/WFQ fair-share order.
+    /// Excess tasks stay in bounded per-tenant FIFO deferral queues; only anti-OOM overflow
+    /// tasks are returned to the caller for backpressure.
     pub async fn dispatch_batch(&self, tasks: Vec<StagedTask>) -> Result<(DispatchReport, Vec<StagedTask>)> {
         let mut report = DispatchReport::default();
-        let mut deferred = Vec::new();
-        let mut per_tenant_counts: HashMap<String, usize> = HashMap::new();
 
+        // Filter out tasks belonging to revoked shards before entering WFQ/DRF queues.
+        let mut active_tasks = Vec::with_capacity(tasks.len());
         for task in tasks {
-            // Re-verify live ownership and monotonic watchdog on every task so a shard
-            // revoked mid-batch immediately stops dispatching without emitting zombie traffic.
+            if self.shard_table.active_token(task.virtual_shard_id).is_some() {
+                active_tasks.push(task);
+            } else {
+                report.skipped_revoked_count += 1;
+            }
+        }
+
+        // Run WFQ + DRF fair-share pass across incoming due tasks + buffered deferral queues.
+        let outcome = self.wfq_drf.schedule_tick(active_tasks);
+        report.deferred_by_wfq_count = outcome.deferred_count;
+
+        for task in outcome.emit_now {
             let Some(fencing_token) = self.shard_table.active_token(task.virtual_shard_id) else {
                 report.skipped_revoked_count += 1;
                 continue;
             };
-
-            // Per-tenant WFQ shaping: cap dispatches per tenant in a single tick so a
-            // bursty noisy-neighbor cannot starve other tenants sharing the same wheel.
-            let count = per_tenant_counts
-                .entry(task.envelope.tenant_id.clone())
-                .or_insert(0);
-            if *count >= self.max_per_tenant_per_tick {
-                report.deferred_by_wfq_count += 1;
-                deferred.push(task);
-                continue;
-            }
-            *count += 1;
-
-            // Publish the task to Kafka with its fencing token and update tick metrics.
             self.dispatch_single(&task, fencing_token).await?;
             report.dispatched_count += 1;
             if task.is_recurring {
@@ -91,7 +109,7 @@ impl Dispatcher {
             }
         }
 
-        Ok((report, deferred))
+        Ok((report, outcome.overflow_tasks))
     }
 
     /// Publishes a single due task to its priority-tier Kafka topic, emits an async
@@ -178,15 +196,19 @@ impl Dispatcher {
         let mut rejected = 0usize;
         let now_ms = Utc::now().timestamp_millis();
 
-        // Commit each pending watermark via ScyllaDB Paxos LWT (`IF lease_fencing_token <= τ`);
-        // if rejected, a newer owner holds τ + 1 so immediately self-revoke the shard locally.
+        // Commit each pending watermark via ScyllaDB Paxos LWT (`IF lease_fencing_token <= τ`),
+        // clamping behind the oldest WFQ-deferred task (Section 13.2 crash-safe holdback).
         for ((tenant_id, shard_id), (epoch_ms, job_id, token)) in batch {
+            let safe_epoch_ms = match self.wfq_drf.oldest_deferred_epoch_ms(&tenant_id, shard_id) {
+                Some(oldest_deferred) => epoch_ms.min(oldest_deferred.saturating_sub(1)),
+                None => epoch_ms,
+            };
             let applied = self
                 .store
                 .checkpoint_watermark_lwt(ShardProgressRecord {
                     tenant_id: tenant_id.clone(),
                     virtual_shard_id: shard_id,
-                    last_dispatched_epoch_ms: epoch_ms,
+                    last_dispatched_epoch_ms: safe_epoch_ms,
                     last_dispatched_job_id: job_id,
                     lease_fencing_token: token,
                     updated_at_ms: now_ms,

@@ -29,10 +29,10 @@ Each **Unified Scheduler Node Pod** is a **purely in-memory, compute-only Rust p
 │                 └────────────────────┐                 ┌─────────────────┘                      │
 │                                      ▼                 ▼                                        │
 │                        ┌──────────────────────────────────────────────┐                         │
-│                        │   Per-Shard Dedup Set + 4-Tier HTW Core      │                         │
+│                        │   Per-Shard Dedup Set + Lean 2-Tier HTW Core │                         │
 │                        │   • wheel.insert_if_absent() (< 50ns)        │                         │
 │                        │   • Wheel 0 (100×10ms, Tier 0 P99 < 20ms)    │                         │
-│                        │   • Wheel 1 (60×1s) ← Wheel 2 (60×1m) ← W3/4 │                         │
+│                        │   • Wheel 1 (3,600×1s = 60m horizon, 1-hop)  │                         │
 │                        └──────────────────────┬───────────────────────┘                         │
 │                                               │ O(1) Atomic Swap (< 50ns)                       │
 │                                               ▼                                                 │
@@ -54,17 +54,14 @@ Each **Unified Scheduler Node Pod** is a **purely in-memory, compute-only Rust p
 
 ---
 
-## 2. In-Memory Hierarchical Timing Wheel (`Wheel 0..4`) & Cascade Pool
+## 2. In-Memory Lean 2-Tier Hierarchical Timing Wheel (`Wheel 0` & `Wheel 1`)
 
 ### 2.1. Wheel Ring Geometry & Priority Precision
 
 | Wheel Tier | Buckets | Tick Resolution | Coverage | Role |
 | :--- | :--- | :--- | :--- | :--- |
-| **`Wheel 0` (Sub-Second)** | `100` | `10 ms` | `1 second` | **Tier 0 only** (`T - 1s` cascade from Wheel 1) → guarantees **$P50 < 5\text{ms}, P99 < 20\text{ms}$** dispatch precision. |
-| **`Wheel 1` (Seconds)** | `60` | `1 second` | `60 seconds` | Active execution ring (Tier 1 dispatches on `100ms` sub-buckets; Tier 2 on `1s` tick). |
-| **`Wheel 2` (Minutes)** | `60` | `1 minute` | `60 minutes` | Holds 100% of steady-state `30m` lookahead window (slots `0..30`). |
-| **`Wheel 3` (Hours)** | `24` | `1 hour` | `24 hours` | Dormant (`< 1 KB` overhead); activated for ephemeral timers or DB-maintenance `LOADER_HORIZON` expansion. |
-| **`Wheel 4` (Days)** | `30` | `1 day` | `30 days` | Dormant (`< 1 KB` overhead); emergency horizon buffer. |
+| **`Wheel 0` (Sub-Second)** | `100` | `10 ms` | `1 second` | **Tier 0 only** (`T - 1s` single-hop cascade from Wheel 1) → guarantees **$P50 < 5\text{ms}, P99 < 20\text{ms}$** dispatch precision. |
+| **`Wheel 1` (Seconds)** | `3,600` | `1 second` | `60 minutes` | Directly holds 100% of Band 2 (`1s–10s`), Band 3 (`10s–30m`), and Band 4 (`T - 30m` frontier) tasks with **2× headroom** over the 30m in-memory window; eliminates multi-tier cascade chains (`Wheel 2/3/4`). Long-horizon (`> 30m` to `30d`) tasks remain on ScyllaDB NVMe until pulled by the Band 4 Frontier Loader. |
 
 ### 2.2. Compact In-Memory Representation (`64 bytes` per Entry)
 
@@ -86,11 +83,11 @@ pub struct CompactTaskEntry {
 ```
 
 * **Per-Shard $O(1)$ Deduplication**: Each active shard maintains `active_wheel_jobs: DashSet<Uuid>` (`< 50ns` lookup). `wheel.insert_if_absent(entry)` atomically checks/inserts the `job_id` before linking into the target slot, guaranteeing zero duplicate wheel entries across Band 3 gRPC pushes, Band 4 frontier scans, and CDC failsafe sweeps.
-* **Lock Striping**: Each wheel bucket has its own fine-grained `parking_lot::Mutex` (`60` independent locks on Wheel 1, `60` on Wheel 2, `100` on Wheel 0) so parallel gRPC staging, Loader ingestion, and cascade workers never serialize on a global wheel lock.
+* **Lock Striping**: Each wheel bucket has its own fine-grained `parking_lot::Mutex` (`100` independent locks on Wheel 0, `3,600` on Wheel 1) so parallel gRPC staging, Loader ingestion, and single-hop `Wheel 1 → Wheel 0` cascade workers never serialize on a global wheel lock.
 
-### 2.3. Lock-Free Background Cascade Worker Pool (`T - 5s` Pre-Roll)
-To prevent a minute bucket holding `100,000+` tasks from stalling the `10ms`/`1s` tick thread:
-1. **$O(1)$ Atomic Bucket Detachment (`< 50ns`)**: At `$T - 5\text{s}$` before the next minute boundary, the tick thread atomically swaps the Wheel 2 slot head (`AtomicPtr::swap(null_mut(), AcqRel)`) and immediately resumes ticking.
+### 2.3. Single-Hop Background Cascade (`Wheel 1 → Wheel 0` at `T - 1s`)
+To prevent a dense `1s` bucket holding `100,000+` Tier-0 tasks from stalling the `10ms` tick thread:
+1. **$O(1)$ Atomic Bucket Detachment (`< 50ns`)**: At `$T - 1\text{s}$` before the next second boundary, the tick thread atomically detaches the `Wheel 1` slot (`std::mem::take`) and immediately resumes ticking.
 2. **Cache-Line-Padded Vyukov MPMC Ring Buffer**: The detached chain is sliced into `1,000`-task `TaskChunkBatch` blocks and pushed into a power-of-two, 64-byte-padded lock-free MPMC queue (`crossbeam_queue::ArrayQueue` / custom Vyukov ring).
 3. **Adaptive 3-Phase Worker Backoff**: Cascade workers spin `0..32` iterations (`std::hint::spin_loop()`, `~10–40ns`), yield `33..64` (`std::thread::yield_now()`), then park on `tokio::sync::Notify` until the next detach.
 4. **Tiered Shedding**: Under burst load (`> 80%` ring occupancy), cascade workers prioritize Tier 0/1 chunks and dynamically expand concurrency up to `4×` CPU cores.
@@ -105,7 +102,7 @@ To prevent a minute bucket holding `100,000+` tasks from stalling the `10ms`/`1s
   1. Look up `shard_id` in local `ShardTable` (`DashMap<ShardId, ShardState>`).
   2. Verify `shard.is_lease_alive()` (monotonic watchdog `< 1,500ms`) AND `req.fencing_token >= shard.fencing_token`.
   3. On mismatch or revoked shard, immediately return `Status::failed_precondition("STALE_FENCING_TOKEN")` with metadata headers `x-current-owner` and `x-current-token` so Envoy Smart LB retries against the new owner in `< 5ms`.
-* **O(1) Insertion**: For each task in the batch, call `wheel.insert_if_absent()` (`< 1μs` per task) into `Wheel 0` (if Tier 0 & $\Delta t \le 1\text{s}$), `Wheel 1` ($\Delta t < 60\text{s}$), or `Wheel 2` ($60\text{s} \le \Delta t \le 30\text{m}$).
+* **O(1) Insertion**: For each task in the batch, call `wheel.insert_if_absent()` (`< 1μs` per task) into `Wheel 0` (if Tier 0 & $\Delta t < 1\text{s}$) or `Wheel 1` ($1\text{s} \le \Delta t < 3,600\text{s}$).
 
 ### 3.2. Feeder B: In-Process Loader Engine (Band 4 Steady-State & Recovery)
 * **Driver**: Async Rust `scylla` driver (`LOCAL_QUORUM` consistency, shard-aware token routing to local-AZ ScyllaDB nodes).
@@ -127,7 +124,7 @@ When **Zonal Coordinator** reassigns an orphaned shard to replacement **Node B**
    * Fetch `last_dispatched_watermark_ms` from `async_tier_global.shard_progress` (handles cross-hour crash boundaries like `14:59:58` → `15:00:03`).
    * Scan ScyllaDB `[T_watermark, Now() + 30m)` in `RECOVERY` mode (reloading both `ACTIVE_PUSH` and `COLD_SCAN`).
 3. **Step 3 — Split Window Reconciliation**:
-   * **Future Zone (`scheduled_epoch_ms > Now() + 10s`)**: Definitely never dispatched by dead Node A → insert directly into Wheel 2 with **zero Redis calls**.
+   * **Future Zone (`scheduled_epoch_ms > Now() + 10s`)**: Definitely never dispatched by dead Node A → insert directly into Wheel 1 (`3,600 × 1s`) with **zero Redis calls**.
    * **Vulnerability Window (`[T_watermark, Now() + 10s]`)**: Issue a single pipelined `scheduler-idemp-redis` batch lookup (`EXISTS cancelled:{id}`, `EXISTS lease:{id}`, `GET idemp:{t}:{k}`, `GET job:term:{t}:{id}`):
      * Hit on `cancelled:`, active `lease:`, or terminal `idemp:`/`job:term:` → **DISCARD** (already cancelled, in-flight, or completed).
      * Miss on all → **LOAD**: if `scheduled_epoch_ms <= Now()`, mark **Overdue** and dispatch immediately to Kafka `jobs.dispatch.<tier>` (or Wheel 1 Slot 0); otherwise insert into Wheel 0/1.
@@ -156,7 +153,7 @@ If `[applied] == false`, the node immediately detects it has been fenced and rev
 ### 5.3. 500ms Heartbeat, 1.5s Monotonic Watchdog & Graceful Drain
 * **Coordinator Heartbeat (`500ms`)**: Sends active shard list, fencing tokens, CPU/RAM/lag telemetry to Zonal Coordinator via bidirectional gRPC stream.
 * **Hardware Watchdog (`CLOCK_MONOTONIC_RAW`, `1,500ms`)**: Uses `std::time::Instant` (Linux `CLOCK_MONOTONIC_RAW`, immune to NTP clock jumps). If `1,500ms` elapse without a Coordinator heartbeat ACK, the watchdog immediately halts the Loader, rejects `StageTaskBatch()` RPCs, and unlinks all in-memory wheel shards **before** the Coordinator grants $\tau + 1$ to another node.
-* **Graceful Handoff (`PrepareHandoff` / `SIGTERM`)**: Stops Loader for the migrating shard, drains the current `1s` Wheel 1 tick, commits the final LWT watermark, and drops Wheel 2–4 entries in $O(1)$ (zero network state transfer—Node B rehydrates cleanly from ScyllaDB).
+* **Graceful Handoff (`PrepareHandoff` / `SIGTERM`)**: Stops Loader for the migrating shard, drains the current `1s` Wheel 1 tick, commits the final LWT watermark, and drops future Wheel 1 entries in $O(1)$ (zero network state transfer—Node B rehydrates cleanly from ScyllaDB).
 
 ---
 
@@ -180,10 +177,7 @@ distributed-jobs-schedular-design/
     └── src/
         ├── main.rs                   # CLI/env bootstrap, tonic server, watchdog, graceful SIGTERM
         ├── shard_table.rs            # Active ShardTable, monotonic lease watchdog, graceful drain
-        ├── wheel/
-        │   ├── mod.rs                # 4-Tier HTW + Wheel 0 (10ms) + active_wheel_jobs dedup
-        │   ├── entry.rs              # 64-byte CompactTaskEntry + slab arena
-        │   └── cascade_pool.rs       # AtomicPtr detach + Vyukov MPMC ring + 3-phase backoff
+        ├── wheel.rs                  # Lean 2-Tier HTW: Wheel 0 (100×10ms) + Wheel 1 (3,600×1s) + active_wheel_jobs dedup
         ├── feeders/
         │   ├── grpc_stage.rs         # Hosted tonic StageTaskBatch() + STALE_FENCING_TOKEN guard
         │   └── loader.rs             # 1m Sliding Frontier, LIMIT 5000 paging, Band 3 isolation, Rehydration
@@ -199,7 +193,7 @@ distributed-jobs-schedular-design/
 
 ### 7.1. Key Prometheus Metrics (`/metrics` on `:9093`)
 * `scheduler_dispatch_drift_ms{az, tier, band}` (Histogram: alerts if Tier 0 $P99 > 20\text{ms}$ or Tier 1 $P99 > 200\text{ms}$)
-* `scheduler_wheel_active_tasks{wheel="0|1|2|3|4"}` & `scheduler_cascade_detach_ns` (Histogram)
+* `scheduler_wheel_active_tasks{wheel="0|1"}` & `scheduler_cascade_detach_ns` (Histogram)
 * `scheduler_loader_frontier_lag_ms{shard}` & `scheduler_rehydration_duration_ms` (Target `< 2,000ms`)
 * `scheduler_stale_fencing_rejections_total` & `scheduler_watchdog_self_revocations_total`
 * `scheduler_lwt_watermark_conflicts_total`
@@ -209,7 +203,7 @@ distributed-jobs-schedular-design/
 * Local 3-AZ `kind` infra adds a 3-node ScyllaDB `StatefulSet` (or single-node ScyllaDB dev mode in `local-kind` with 3-AZ StatefulSet in `gke-prod`) + `cql-schema-init` Job creating `scheduled_jobs`, `job_lookup`, `shard_leases`, and `shard_progress`.
 
 ### 7.3. Automated Testing Pyramid
-1. **Unit Tests (`cargo test -p scheduler-node`)**: `Wheel 0` 10ms precision, `Wheel 2 → Wheel 1` 100K-task cascade under `< 50ns` tick detach, `insert_if_absent` dedup, Band 3 `ACTIVE_PUSH` skip in `STEADY_STATE` vs. reload in `RECOVERY`, `1,500ms` watchdog self-revocation, and `STALE_FENCING_TOKEN` gRPC rejection.
+1. **Unit Tests (`cargo test -p scheduler-node`)**: `Wheel 0` 10ms precision, single-hop `Wheel 1 → Wheel 0` cascade under `< 50ns` tick detach, `insert_if_absent` dedup, Band 3 `ACTIVE_PUSH` skip in `STEADY_STATE` vs. reload in `RECOVERY`, `1,500ms` watchdog self-revocation, and `STALE_FENCING_TOKEN` gRPC rejection.
 2. **Integration & Chaos Tests (`local-kind`)**: Crash Node A (`SIGKILL`) mid-second → verify Node B rehydrates from `shard_progress`, filters completed/active jobs via `scheduler-idemp-redis`, dispatches overdue tasks immediately, and rejects Node A's stale LWT watermark write (`IF lease_fencing_token <= τ`).
 
 ---
@@ -217,5 +211,5 @@ distributed-jobs-schedular-design/
 ## 8. Pre-Implementation Sign-Off
 
 1. **Language & Runtime**: Rust (`tokio` + `tonic` + `scylla` + `rdkafka`), reusing `common-types`, `kafka-kit`, `redis-kit`, and `telemetry-kit` inside the existing Cargo monorepo. **Confirmed?**
-2. **Wheel Core**: Lean production profile (`Wheel 0` 10ms for Tier 0 + `Wheel 1` 1s + `Wheel 2` 1m, with dormant `Wheel 3/4` hooks for horizon expansion). **Confirmed?**
+2. **Wheel Core**: Lean 2-Tier production profile (`Wheel 0`: `100 × 10ms` for Tier 0 + `Wheel 1`: `3,600 × 1s` covering the 60m horizon; long-horizon `> 30m` jobs stay on ScyllaDB NVMe). **Confirmed?**
 3. **Local `kind` ScyllaDB**: Add ScyllaDB + `cql-schema-init` Job to `deploy/k8s/infra/base.yaml` so `scheduler-node` and `scheduler-coordinator` run full end-to-end tests locally. **Confirmed?**

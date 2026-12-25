@@ -598,12 +598,12 @@ At any wall-clock time $T$, the steady-state Band 4 Loader scans ScyllaDB exclus
 
 ![Hierarchical Timing Wheel: Asynchronous Cascade Worker Pool Architecture](assets/htw_cascade_worker_pool.png)
 
-When Wheel 2 advances a minute bucket holding **100,000+ tasks**, synchronous traversal on the tick thread would stall execution by $20\text{--}50\text{ms}$ and violate Tier-0 latency SLOs. Cascading is therefore offloaded to an asynchronous cascade worker pool:
+When a 1-second `Wheel 1` Tier-0 sub-bucket holds **100,000+ burst tasks** at `T - 1s`, synchronous redistribution on the `10ms` tick thread would stall execution and violate Tier-0 `P99 < 20ms` SLOs. Cascading is therefore offloaded to a dedicated lock-free MPMC background cascade worker pool (`services/scheduler-node/src/cascade_pool.rs`):
 
-1. **$O(1)$ Atomic Bucket Detachment**: The tick thread performs an atomic pointer swap (`atomic.SwapPointer`), detaching the expired doubly-linked list in **$< 50\text{ns}$** and immediately continuing Wheel 1 ticks.
-2. **Lock-Free MPMC Chunked Ring Buffer**: The detached list is sliced into **1,000-task chunks** (`TaskChunkBatch`) and pushed into a power-of-two, cache-line-padded (64-byte) Vyukov MPMC ring buffer. Cascade workers claim slots via lock-free `atomic.CompareAndSwapUint64` with `Acquire`/`Release` barriers—avoiding false sharing and serial bottlenecks.
-3. **Adaptive Three-Phase Backoff**: Idle cascade workers spin with CPU `PAUSE` instructions (0–32 retries, $\sim 10\text{--}40\text{ns}$), yield OS threads (`runtime.Gosched()`, 33–64 retries), and park on `sync.Cond` futexes woken on the next minute detach.
-4. **Striped Parallel Insertion & $T-5\text{s}$ Pre-Roll**: Workers re-hash tasks into Wheel 1 under fine-grained per-slot mutexes (60 independent locks) starting **$5\text{s}$ before the minute boundary** ($T-5\text{s}$), expanding up to 4x concurrency under bursts and shedding Tier-2 pre-fetches first to protect Tier-0 SLAs.
+1. **Per-Tier `Wheel 1` Sub-Buckets & $O(1)$ Tier-0-Only Detachment**: Each of the `3,600 × 1s` `Wheel 1` slots is partitioned into 3 independent per-tier sub-buckets (`[Tier 0, Tier 1, Tier 2]`). At `T - 1s` on each `1s` boundary, the `10ms` tick loop detaches **only `wheel1[next_slot][TIER_0]`** via `std::mem::take` (**`< 50ns`, $O(1)$**) and immediately resumes ticking. Tier 1 (`100ms` cadence) and Tier 2 (`1s` cadence) sub-buckets are never locked or scanned, keeping `Wheel 0` a dedicated Tier-0 express lane immune to bulk Tier-2 midnight spikes.
+2. **Lock-Free MPMC Chunked Ring Buffer**: The detached Tier-0 vector is sliced into **1,000-task, 64-byte cache-line-aligned chunks** (`TaskChunkBatch`) and pushed onto a power-of-two bounded Vyukov MPMC ring buffer (`crossbeam_queue::ArrayQueue`, `4,096`-chunk capacity = `4M` in-flight Tier-0 tasks), with inline fallback if saturated so zero Tier-0 tasks are ever dropped.
+3. **Adaptive Three-Phase Backoff**: Idle background Tokio cascade workers spin (`std::hint::spin_loop()`, `0..32` polls), yield (`tokio::task::yield_now().await`, `33..64` polls), and park on `tokio::sync::Notify` until woken by the next `T - 1s` Tier-0 detach.
+4. **Striped Parallel Insertion into `Wheel 0` (`T - 1s` Pre-Roll)**: Workers group each 1,000-task chunk by destination `10ms` bucket and insert into `Wheel 0` under `100` independent fine-grained `parking_lot::Mutex` locks (1 lock per destination bucket), guaranteeing `P50 < 5ms` and `P99 < 20ms` Tier-0 dispatch precision while Tier 1 and Tier 2 dispatch directly from `Wheel 1`.
 
 ---
 
@@ -637,11 +637,10 @@ A single 30-minute window for a busy tenant might hold hundreds of thousands of 
 3. **Cross-Hour Bucket Transitions**: If a 30-minute window crosses the hour boundary (e.g., from `14:45` to `15:15`), the Loader queries `time_bucket = '2026-11-15-14'` for minutes 45 through 59, and then seamlessly rolls over to query `time_bucket = '2026-11-15-15'` for minutes 00 through 14.
 
 ##### 3. In-Memory Placement Mechanics
-For each record returned, the Loader calculates the execution delta $\Delta t = T_{sched} - Now()$ and stages the task into the appropriate Hierarchical Timing Wheel tier:
-* $\Delta t < 60s \implies$ Wheel 1 (Seconds, slot: $(cur\_sec + \Delta t) \pmod{60}$).
-* $60s \le \Delta t < 3,600s \implies$ Wheel 2 (Minutes).
-* $3,600s \le \Delta t < 86,400s \implies$ Wheel 3 (Hours).
-* $\ge 86,400s \implies$ Wheel 4 (Days).
+For each record returned, the Loader calculates the execution delta $\Delta t = T_{sched} - Now()$ and stages the task into the Lean 2-Tier Hierarchical Timing Wheel:
+* **Priority Tier 0 & $\Delta t < 1\text{s}$** $\implies$ `Wheel 0` (`100 × 10ms` express lane).
+* **$1\text{s} \le \Delta t < 3,600\text{s}$** (or non-Tier-0 $< 1\text{s}$) $\implies$ `Wheel 1` (`3,600 × 1s`, routed into the slot's per-tier `[Tier 0 | Tier 1 | Tier 2]` sub-bucket).
+* **$\Delta t > 30\text{m}$** (up to 30 days) $\implies$ Remains on ScyllaDB NVMe (`ColdScan`) until pulled into `Wheel 1` by the Band 4 Frontier Loader at $T - 30\text{m}$ (no `Wheel 2/3/4` rings exist in production RAM).
 
 ##### 4. Cursor Tracking & Adaptive Backpressure
 * **Monotonic Watermark Advance**: The Loader maintains a persistent watermark `last_loaded_epoch_ms` per shard, advancing it only after a 1-minute slice has been successfully placed into the timing wheel.

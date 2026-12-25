@@ -43,6 +43,7 @@ chrono = { version = "0.4", features = ["serde"] }
 rand = "0.8"
 bytes = "1.9"
 dashmap = "6.1"
+crossbeam-queue = "0.3"
 parking_lot = "0.12"
 lru = "0.12"
 prometheus = "0.13"

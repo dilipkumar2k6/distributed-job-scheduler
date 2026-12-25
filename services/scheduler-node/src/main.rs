@@ -142,7 +142,14 @@ async fn main() -> Result<()> {
         1_000,
     ));
 
-    // Background 10ms wheel tick + 500ms watchdog/lease-sync/watermark + 5s Band 4 frontier sweep.
+    // Spawn lock-free MPMC background CascadeWorkerPool (Wheel 1 [Tier 0] -> Wheel 0 [10ms]).
+    let cascade_workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
+    node.cascade_pool.spawn_workers(cascade_workers);
+
+    // Background 3-cadence wheel tick (10ms Tier 0 / 100ms Tier 1 / 1s Tier 2 + T-1s W1->W0 cascade)
+    // + 500ms watchdog/lease-sync/watermark + 5s Band 4 frontier sweep.
     let bg = node.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(10));
@@ -151,7 +158,7 @@ async fn main() -> Result<()> {
             tick.tick().await;
             ticks += 1;
             let now = Utc::now().timestamp_millis();
-            if let Err(err) = bg.tick_dispatch(now).await {
+            if let Err(err) = bg.tick_10ms(now, ticks).await {
                 warn!(error = %err, "wheel tick dispatch error");
             }
             if ticks % 50 == 0 {

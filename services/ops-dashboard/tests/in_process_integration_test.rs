@@ -1164,7 +1164,7 @@ async fn uc10_wfq_noisy_neighbor_fairness_and_deadline_expiration() {
     let rep = node.tick_dispatch(now_ms + 1_000).await.unwrap();
     assert_eq!(rep.dispatched_count, 5);
     assert_eq!(rep.deferred_by_wfq_count, 7);
-    assert_eq!(node.wheel.staged_count(), 7); // All 7 deferred tasks safely re-staged in RAM wheel!
+    assert_eq!(node.dispatcher.wfq_drf().total_deferred_tasks(), 7); // Held in per-tenant WFQ Deferral Queue!
 
     let msgs = kafka.messages_for_topic("jobs.dispatch.tier1");
     let quiet_dispatched = msgs.iter().filter(|m| m.key.starts_with("quiet-tenant:")).count();
@@ -1176,6 +1176,7 @@ async fn uc10_wfq_noisy_neighbor_fairness_and_deadline_expiration() {
     for t in 2..=5 {
         let _ = node.tick_dispatch(now_ms + t * 1_000).await.unwrap();
     }
+    assert_eq!(node.dispatcher.wfq_drf().total_deferred_tasks(), 0);
     assert_eq!(node.wheel.staged_count(), 0);
     assert_eq!(kafka.messages_for_topic("jobs.dispatch.tier1").len(), 12);
 

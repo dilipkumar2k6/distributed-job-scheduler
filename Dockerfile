@@ -18,7 +18,10 @@ COPY tools ./tools
 
 # Stage: test (run `docker build --target test .` to execute full workspace unit tests)
 FROM builder AS test
-RUN cargo test --workspace
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/workspace/target \
+    cargo test --workspace
 
 # Stage: release binaries (uses BuildKit cache mounts for fast incremental rebuilds)
 FROM builder AS build-release
