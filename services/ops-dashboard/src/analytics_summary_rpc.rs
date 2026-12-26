@@ -10,7 +10,7 @@ use crate::store::AnalyticsSummary;
 use axum::{extract::State, Json};
 use std::sync::Arc;
 
-/// Handles `GET /api/v1/analytics/summary`.
+/// Handles `GET /api/v1/analytics/summary` (backed by ClickHouse OLAP when configured).
 pub async fn handle(State(cp): State<Arc<OpsDashboardService>>) -> Json<AnalyticsSummary> {
-    Json(cp.analytics())
+    Json(cp.analytics_live().await)
 }

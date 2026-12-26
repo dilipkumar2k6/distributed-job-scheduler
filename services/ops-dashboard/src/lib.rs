@@ -4,6 +4,7 @@
 pub mod analytics_slos_rpc;
 pub mod analytics_summary_rpc;
 pub mod cancel_job_rpc;
+pub mod clickhouse_store;
 pub mod cluster_topology_rpc;
 pub mod create_schedule_rpc;
 pub mod dashboard_ui_rpc;

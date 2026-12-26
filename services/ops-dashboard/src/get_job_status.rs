@@ -6,6 +6,7 @@
 //! 3. **Tier 3 (`ScyllaDB scheduler.job_lookup`)**: `SCHEDULED` / `CANCELLED` (Bands 3 & 4 durable index)
 //! 4. **Tier 4 (`OpsDashboardStore` / ClickHouse)**: Historical lifecycle timeline & fallback
 
+use crate::clickhouse_store::ClickHouseAnalyticsStore;
 use crate::store::OpsDashboardStore;
 use chrono::Utc;
 use common_types::{JobLifecycleState, LifecycleEvent, PriorityTier};
@@ -48,7 +49,7 @@ fn parse_state(raw: &str) -> JobLifecycleState {
 }
 
 /// Executes the deterministic 4-tier `GetJobStatus` precedence waterfall (Section 14.2):
-/// `scheduler-idemp-redis` > `scheduler-edge-redis` > `ScyllaDB job_lookup` > `OpsDashboardStore`.
+/// `scheduler-idemp-redis` > `scheduler-edge-redis` > `ScyllaDB job_lookup` > `ClickHouse` / `OpsDashboardStore`.
 pub async fn resolve_job_status(
     tenant_id_hint: Option<&str>,
     job_id: &str,
@@ -56,10 +57,24 @@ pub async fn resolve_job_status(
     edge_store: &Arc<dyn EdgeStore>,
     shard_store: &Arc<dyn ShardStore>,
     dashboard_store: &Arc<OpsDashboardStore>,
+    clickhouse: Option<&Arc<ClickHouseAnalyticsStore>>,
 ) -> Option<JobStatusView> {
-    // Load any historical lifecycle timeline from Tier 4 (`OpsDashboardStore`) up front so we
-    // can both enrich live states with event history and infer `tenant_id` when omitted.
-    let cached = dashboard_store.get_job(job_id);
+    // Load any historical lifecycle timeline from Tier 4 (local cache or durable ClickHouse) up front
+    // so we can enrich live states with event history and infer `tenant_id` when omitted.
+    let mut cached = dashboard_store.get_job(job_id);
+    let mut tier4_source = "ops-dashboard-store";
+    if cached.is_none() {
+        if let Some(ch) = clickhouse {
+            match ch.query_job_record(job_id).await {
+                Ok(Some(rec)) => {
+                    cached = Some(rec);
+                    tier4_source = "clickhouse";
+                }
+                Ok(None) => {}
+                Err(err) => warn!(job_id, error = %err, "GetJobStatus Tier 4 (ClickHouse) lookup failed"),
+            }
+        }
+    }
     let tenant_id = tenant_id_hint
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -147,13 +162,13 @@ pub async fn resolve_job_status(
         }
     }
 
-    // Tier 4: `OpsDashboardStore` / ClickHouse historical lifecycle index fallback.
+    // Tier 4: ClickHouse / `OpsDashboardStore` historical lifecycle index fallback.
     cached.map(|rec| JobStatusView {
         job_id: rec.job_id,
         tenant_id: rec.tenant_id,
         priority_tier: rec.priority_tier,
         current_state: rec.current_state,
-        resolved_from: "ops-dashboard-store".to_string(),
+        resolved_from: tier4_source.to_string(),
         scheduled_epoch_ms: None,
         virtual_shard_id: None,
         last_updated_ms: rec.last_updated_ms,
@@ -238,7 +253,7 @@ mod tests {
             error_message: None,
             availability_zone: "us-east1-a".to_string(),
         });
-        let r4 = resolve_job_status(Some("acme"), "job-wf", &lease, &edge, &scylla, &dash)
+        let r4 = resolve_job_status(Some("acme"), "job-wf", &lease, &edge, &scylla, &dash, None)
             .await
             .unwrap();
         assert_eq!(r4.resolved_from, "ops-dashboard-store");
@@ -249,7 +264,7 @@ mod tests {
             .upsert_scheduled_job(mk_row("acme", "job-wf", 1_700_003_600_000))
             .await
             .unwrap();
-        let r3 = resolve_job_status(Some("acme"), "job-wf", &lease, &edge, &scylla, &dash)
+        let r3 = resolve_job_status(Some("acme"), "job-wf", &lease, &edge, &scylla, &dash, None)
             .await
             .unwrap();
         assert_eq!(r3.resolved_from, "scylla-job-lookup");
@@ -265,7 +280,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let r2 = resolve_job_status(Some("acme"), "job-wf", &lease, &edge, &scylla, &dash)
+        let r2 = resolve_job_status(Some("acme"), "job-wf", &lease, &edge, &scylla, &dash, None)
             .await
             .unwrap();
         assert_eq!(r2.resolved_from, "scheduler-edge-redis");
@@ -280,9 +295,10 @@ mod tests {
             redis_kit::PreflightOutcome::Acquired { fencing_token } => fencing_token,
             other => panic!("unexpected preflight: {other:?}"),
         };
-        let r1_exec = resolve_job_status(Some("acme"), "job-wf", &lease, &edge, &scylla, &dash)
-            .await
-            .unwrap();
+        let r1_exec =
+            resolve_job_status(Some("acme"), "job-wf", &lease, &edge, &scylla, &dash, None)
+                .await
+                .unwrap();
         assert_eq!(r1_exec.resolved_from, "scheduler-idemp-redis");
         assert_eq!(r1_exec.current_state, JobLifecycleState::Executing);
 
@@ -290,7 +306,7 @@ mod tests {
             .finalize_terminal_cas("job-wf", "acme", "idem-wf", "w-1", tok, "COMPLETED", 3600)
             .await
             .unwrap();
-        let r1_done = resolve_job_status(None, "job-wf", &lease, &edge, &scylla, &dash)
+        let r1_done = resolve_job_status(None, "job-wf", &lease, &edge, &scylla, &dash, None)
             .await
             .unwrap();
         assert_eq!(r1_done.resolved_from, "scheduler-idemp-redis");

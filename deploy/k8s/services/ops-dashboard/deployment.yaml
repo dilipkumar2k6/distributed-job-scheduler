@@ -60,6 +60,10 @@ spec:
               value: "kafka-bulk-headless:9092"
             - name: S3_ENDPOINT
               value: "http://minio:9000"
+            - name: CLICKHOUSE_URL
+              value: "http://clickhouse:8123"
+            - name: ENVOY_XDS_ROUTER_URL
+              value: "http://envoy-shard-router:15001"
           ports:
             - containerPort: 8090
               name: http

@@ -10,7 +10,7 @@ use crate::slo::SloEvaluation;
 use axum::{extract::State, Json};
 use std::sync::Arc;
 
-/// Handles `GET /api/v1/analytics/slos`.
+/// Handles `GET /api/v1/analytics/slos` (backed by ClickHouse OLAP when configured).
 pub async fn handle(State(cp): State<Arc<OpsDashboardService>>) -> Json<Vec<SloEvaluation>> {
-    Json(cp.evaluate_slos())
+    Json(cp.evaluate_slos_live().await)
 }

@@ -11,6 +11,7 @@ use clap::Parser;
 use common_types::{
     LifecycleEvent, PriorityTier, TaskExecutionEnvelope, HEADER_ERROR_FINGERPRINT,
 };
+use ops_dashboard::clickhouse_store::ClickHouseAnalyticsStore;
 use ops_dashboard::service::OpsDashboardService;
 use ops_dashboard::store::{DlqEntry, OpsDashboardStore};
 use ops_dashboard::{
@@ -61,6 +62,9 @@ struct Args {
     s3_endpoint: String,
     #[arg(long, env = "S3_BUCKET", default_value = "scheduler-claim-check")]
     s3_bucket: String,
+    /// Optional ClickHouse HTTP endpoint (e.g. `http://clickhouse:8123`) for durable OLAP analytics & SLOs.
+    #[arg(long, env = "CLICKHOUSE_URL", default_value = "")]
+    clickhouse_url: String,
     /// Optional Envoy Delta-xDS Smart-LB gRPC URL (e.g. `http://envoy-shard-router:15001`).
     #[arg(long, env = "ENVOY_XDS_ROUTER_URL", default_value = "")]
     envoy_xds_router_url: String,
@@ -166,13 +170,38 @@ async fn main() -> Result<()> {
         .with_local_region(args.local_region.clone()),
     );
     let recurring = Arc::new(RecurringEngine::new(ingress.clone()).with_store(store));
-    let cp = Arc::new(OpsDashboardService::new(
+    let mut cp_service = OpsDashboardService::new(
         Arc::new(OpsDashboardStore::new()),
         ingress,
         recurring,
         xds,
         producer,
-    ));
+    );
+    if !args.clickhouse_url.trim().is_empty() {
+        let ch = Arc::new(ClickHouseAnalyticsStore::new(&args.clickhouse_url)?);
+        // Ensure ClickHouse tables exist asynchronously so `ops-dashboard` starts serving immediately
+        // and self-heals if ClickHouse finishes booting after `ops-dashboard`.
+        let ch_init = ch.clone();
+        let ch_url = args.clickhouse_url.clone();
+        tokio::spawn(async move {
+            let mut attempt = 0u32;
+            loop {
+                attempt += 1;
+                match ch_init.ensure_schema().await {
+                    Ok(()) => {
+                        info!(url = %ch_url, attempt, "ClickHouse analytics schema initialized");
+                        break;
+                    }
+                    Err(err) => {
+                        warn!(attempt, error = %err, "ClickHouse schema init retrying");
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
+                }
+            }
+        });
+        cp_service = cp_service.with_clickhouse(ch);
+    }
+    let cp = Arc::new(cp_service);
 
     // Background Kafka consumer ingesting both `jobs.events.lifecycle` AND `jobs.dlq.tier{0,1,2}`
     // emitted by all regional pods so the Control Plane Dashboard reflects live cross-pod job
@@ -211,7 +240,7 @@ async fn main() -> Result<()> {
                                         if let Ok(ev) =
                                             serde_json::from_slice::<LifecycleEvent>(payload)
                                         {
-                                            cp_bg.store.ingest_lifecycle_event(ev);
+                                            cp_bg.record_lifecycle_event(ev).await;
                                         }
                                     } else if let Ok(env) =
                                         serde_json::from_slice::<TaskExecutionEnvelope>(payload)
@@ -231,15 +260,20 @@ async fn main() -> Result<()> {
                                                 }
                                             }
                                         }
-                                        cp_bg.store.ingest_dlq_entry(DlqEntry {
-                                            job_id: env.job_id.clone(),
-                                            tenant_id: env.tenant_id.clone(),
-                                            priority_tier: env.priority_tier,
-                                            error_fingerprint: fp,
-                                            error_message: format!("dead-lettered on {}", msg.topic()),
-                                            envelope: env,
-                                            replayed: false,
-                                        });
+                                        cp_bg
+                                            .record_dlq_entry(DlqEntry {
+                                                job_id: env.job_id.clone(),
+                                                tenant_id: env.tenant_id.clone(),
+                                                priority_tier: env.priority_tier,
+                                                error_fingerprint: fp,
+                                                error_message: format!(
+                                                    "dead-lettered on {}",
+                                                    msg.topic()
+                                                ),
+                                                envelope: env,
+                                                replayed: false,
+                                            })
+                                            .await;
                                     }
                                 }
                                 let _ = consumer.commit_message(&msg, CommitMode::Async);

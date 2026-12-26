@@ -102,6 +102,47 @@ patches:
             cpu: "200m"
             memory: "128Mi"
 
+  # 4b. ClickHouse local sizing (compact CPU/RAM per region so 5 regions stay light on laptop kind)
+  - target:
+      kind: StatefulSet
+      name: clickhouse
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: CLICKHOUSE_SKIP_USER_SETUP
+          value: "1"
+      - op: add
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests:
+            cpu: "10m"
+            memory: "128Mi"
+          limits:
+            cpu: "150m"
+            memory: "512Mi"
+
+  # 4c. Pause non-E2E background ops daemons (scylla-manager, prometheus) in local laptop kind
+  #     to keep 5 sovereign regions + ClickHouse + all 9 Rust services well within laptop CPU budgets.
+  - target:
+      kind: Deployment
+      name: scylla-manager
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 0
+
+  - target:
+      kind: StatefulSet
+      name: prometheus
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 0
+
   # 5. Kafka KRaft single-broker local sizing (192Mi heap)
   - target:
       kind: StatefulSet

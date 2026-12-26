@@ -7,4 +7,5 @@ resources:
   - etcd
   - scylla
   - minio
+  - clickhouse
   - prometheus

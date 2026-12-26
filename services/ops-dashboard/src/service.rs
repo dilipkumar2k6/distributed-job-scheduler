@@ -2,8 +2,9 @@
 //! schedule management, decoupled read-path queries, DLQ safe replay, SLO burn-rate evaluation,
 //! and Envoy Delta-xDS topology inspection.
 
+use crate::clickhouse_store::ClickHouseAnalyticsStore;
 use crate::slo::{evaluate_slo_burn_rate, SloEvaluation};
-use crate::store::{AnalyticsSummary, OpsDashboardStore, DlqEntry, JobRecord};
+use crate::store::{AnalyticsSummary, DlqEntry, JobRecord, OpsDashboardStore};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use common_types::{JobLifecycleState, LifecycleEvent, PriorityTier, TaskExecutionEnvelope};
@@ -24,6 +25,7 @@ use std::sync::Arc;
 /// 7. Cluster Health & xDS Shard Topology
 pub struct OpsDashboardService {
     pub store: Arc<OpsDashboardStore>,
+    pub clickhouse: Option<Arc<ClickHouseAnalyticsStore>>,
     pub ingress: Arc<IngressService>,
     pub recurring: Arc<RecurringEngine>,
     pub xds: XdsControlPlane,
@@ -42,11 +44,38 @@ impl OpsDashboardService {
     ) -> Self {
         Self {
             store,
+            clickhouse: None,
             ingress,
             recurring,
             xds,
             producer,
         }
+    }
+
+    /// Attaches a durable ClickHouse analytics & lifecycle store for production OLAP queries.
+    pub fn with_clickhouse(mut self, ch: Arc<ClickHouseAnalyticsStore>) -> Self {
+        self.clickhouse = Some(ch);
+        self
+    }
+
+    /// Persists a `LifecycleEvent` to both the local cache and ClickHouse (when configured).
+    pub async fn record_lifecycle_event(&self, ev: LifecycleEvent) {
+        if let Some(ref ch) = self.clickhouse {
+            if let Err(err) = ch.insert_lifecycle_event(&ev).await {
+                tracing::warn!(job_id = %ev.job_id, error = %err, "ClickHouse lifecycle insert failed");
+            }
+        }
+        self.store.ingest_lifecycle_event(ev);
+    }
+
+    /// Persists a `DlqEntry` to both the local cache and ClickHouse (when configured).
+    pub async fn record_dlq_entry(&self, entry: DlqEntry) {
+        if let Some(ref ch) = self.clickhouse {
+            if let Err(err) = ch.upsert_dlq_entry(&entry).await {
+                tracing::warn!(job_id = %entry.job_id, error = %err, "ClickHouse DLQ upsert failed");
+            }
+        }
+        self.store.ingest_dlq_entry(entry);
     }
 
     /// Module 1: Submit Job(s) through Ingress 4-band routing and index initial SUBMITTED state.
@@ -76,7 +105,7 @@ impl OpsDashboardService {
                     error_message: None,
                     availability_zone: "local".to_string(),
                 };
-                self.store.ingest_lifecycle_event(ev);
+                self.record_lifecycle_event(ev).await;
             }
         }
         Ok(results)
@@ -107,7 +136,7 @@ impl OpsDashboardService {
             error_message: None,
             availability_zone: "local".to_string(),
         };
-        self.store.ingest_lifecycle_event(ev);
+        self.record_lifecycle_event(ev).await;
         Ok(res)
     }
 
@@ -117,7 +146,7 @@ impl OpsDashboardService {
     }
 
     /// Module 3 (Section 14.2): Multi-Storage-Layer `GetJobStatus` precedence waterfall
-    /// (`scheduler-idemp-redis` > `scheduler-edge-redis` > `ScyllaDB job_lookup` > `OpsDashboardStore`).
+    /// (`scheduler-idemp-redis` > `scheduler-edge-redis` > `ScyllaDB job_lookup` > `ClickHouse` / `OpsDashboardStore`).
     pub async fn get_job_status(
         &self,
         tenant_id: Option<&str>,
@@ -130,18 +159,42 @@ impl OpsDashboardService {
             &self.ingress.edge_store(),
             &self.ingress.shard_store(),
             &self.store,
+            self.clickhouse.as_ref(),
         )
         .await
     }
 
-    /// Module 4: Analytics & SLO Burn-Rate Evaluation.
+    /// Module 4: In-memory analytics snapshot (used by sync unit tests).
     pub fn analytics(&self) -> AnalyticsSummary {
         self.store.analytics_summary()
     }
 
-    /// Evaluates configured dispatch SLOs against current read-path analytics counters.
+    /// Module 4 (Production): Queries ClickHouse OLAP aggregations when configured, falling back
+    /// to the in-memory `OpsDashboardStore` when `CLICKHOUSE_URL` is unset or transiently unreachable.
+    pub async fn analytics_live(&self) -> AnalyticsSummary {
+        if let Some(ref ch) = self.clickhouse {
+            match ch.query_analytics_summary().await {
+                Ok(summary) => return summary,
+                Err(err) => {
+                    tracing::warn!(error = %err, "ClickHouse analytics query failed; falling back to local store");
+                }
+            }
+        }
+        self.store.analytics_summary()
+    }
+
+    /// Evaluates configured dispatch SLOs against the in-memory snapshot (sync unit tests).
     pub fn evaluate_slos(&self) -> Vec<SloEvaluation> {
-        let s = self.store.analytics_summary();
+        Self::slos_from_summary(&self.store.analytics_summary())
+    }
+
+    /// Evaluates configured dispatch SLOs directly from ClickHouse OLAP aggregations when configured.
+    pub async fn evaluate_slos_live(&self) -> Vec<SloEvaluation> {
+        let s = self.analytics_live().await;
+        Self::slos_from_summary(&s)
+    }
+
+    fn slos_from_summary(s: &AnalyticsSummary) -> Vec<SloEvaluation> {
         // Exclude in-flight/submitted/cancelled jobs from the availability denominator so only
         // terminal execution outcomes (completed vs. failed/dead-lettered) drive burn-rate alerts.
         let total = (s.completed + s.failed + s.dead_lettered) as u64;
@@ -226,8 +279,13 @@ impl OpsDashboardService {
                 &HashMap::new(),
             )
             .await?;
-        self.store.ingest_lifecycle_event(ev);
+        self.record_lifecycle_event(ev).await;
         self.store.mark_dlq_replayed(job_id);
+        if let Some(updated) = self.store.get_dlq_entry(job_id) {
+            if let Some(ref ch) = self.clickhouse {
+                let _ = ch.upsert_dlq_entry(&updated).await;
+            }
+        }
         Ok(env)
     }
 

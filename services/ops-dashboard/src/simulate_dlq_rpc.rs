@@ -49,8 +49,8 @@ pub async fn handle(State(cp): State<Arc<OpsDashboardService>>) -> Json<Value> {
         data_residency: Default::default(),
     };
 
-    // Index both the `DeadLettered` lifecycle event and the un-replayed DLQ entry in the read store.
-    cp.store.ingest_lifecycle_event(LifecycleEvent::new(
+    // Persist both the `DeadLettered` lifecycle event and un-replayed DLQ entry (ClickHouse + local cache).
+    cp.record_lifecycle_event(LifecycleEvent::new(
         &env,
         JobLifecycleState::DeadLettered,
         "dispatch-worker-0",
@@ -58,8 +58,9 @@ pub async fn handle(State(cp): State<Arc<OpsDashboardService>>) -> Json<Value> {
         "us-central1-a",
         Some(fp.clone()),
         Some("HTTP 500 downstream timeout after 5 attempts".to_string()),
-    ));
-    cp.store.ingest_dlq_entry(DlqEntry {
+    ))
+    .await;
+    cp.record_dlq_entry(DlqEntry {
         job_id: job_id.clone(),
         tenant_id: env.tenant_id.clone(),
         priority_tier: env.priority_tier,
@@ -67,7 +68,8 @@ pub async fn handle(State(cp): State<Arc<OpsDashboardService>>) -> Json<Value> {
         error_message: "HTTP 500 downstream timeout after 5 attempts".to_string(),
         envelope: env,
         replayed: false,
-    });
+    })
+    .await;
 
-    Json(json!({ "simulated_dlq_job_id": job_id }))
+    Json(json!({ "job_id": job_id, "simulated_dlq_job_id": job_id }))
 }

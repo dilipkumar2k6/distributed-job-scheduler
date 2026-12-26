@@ -16,6 +16,7 @@ ingress-service = { path = "../ingress-service" }
 recurring-engine = { path = "../recurring-engine" }
 tokio = { workspace = true }
 axum = { workspace = true }
+reqwest = { workspace = true }
 dashmap = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
